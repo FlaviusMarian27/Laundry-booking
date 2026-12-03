@@ -78,6 +78,8 @@ The server exposes Streamable HTTP at `http://127.0.0.1:8083/mcp`.
 | `get_bookings` | `since` | `{ "bookings": [...] }`, filtered by creation time across all statuses |
 | `get_noshows` | `since` | `{ "noShows": [...] }`, filtered by recorded no-show time |
 | `get_device_errors` | `since`, `building` | `{ "deviceErrors": [...] }`, filtered by report time and building |
+| `propose_maintenance` | `device_id`, `reason`, `severity` | Core Service confirmation of a `PENDING` maintenance proposal |
+| `propose_penalty` | `user_id`, `reason` | Core Service confirmation of a `PENDING` penalty proposal |
 
 `since` must be an ISO 8601 timestamp with an explicit UTC offset or `Z`.
 The lower bound is inclusive. `building` must be non-blank. The server
@@ -126,7 +128,47 @@ exclude the inventory response body, internal URLs, and stack traces.
 All three data tools require readiness. Device errors also check readiness
 before contacting Core Service. The diagnostic `ping` works independently.
 
-### Core machine inventory
+### Administrative proposals
+
+`device_id` and `user_id` must be positive signed 64-bit integers. The server
+strips surrounding whitespace from `reason` and accepts 1 through 500 characters
+using Core Service's length convention. Maintenance requires `LOW`, `MEDIUM`,
+or `HIGH`. The penalty request omits severity so Core Service can apply its
+`MEDIUM` default.
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"propose_maintenance","arguments":{"device_id":3,"reason":"Faults","severity":"HIGH"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"propose_penalty","arguments":{"user_id":7,"reason":"No-shows"}}}
+```
+
+Example confirmed maintenance response, showing `result.structuredContent`:
+
+```json
+{"proposalId":99,"kind":"MAINTENANCE","targetId":3,"reason":"Faults","severity":"HIGH","status":"PENDING","createdAt":"2026-11-15T18:00:00Z"}
+```
+
+An administrator reviews each pending proposal in Core Service. Creating a
+proposal leaves machine and user state untouched. Proposal state in MCP is updated
+by Kafka events.
+
+The tools require a ready projection and check for a local `PENDING` proposal by
+kind and target. A local match returns `LOCAL_PENDING_PROPOSAL` before sending
+a POST. The check is advisory and may lag behind Core Service. Concurrent requests
+can both pass it. Core Service enforces uniqueness and can return `409`, exposed
+as `PROPOSAL_CONFLICT`. A maintenance conflict can also mean that the machine is
+already under maintenance. A confirmed `201` result is returned even if local
+readiness changes while the POST is in flight.
+
+Core Service returns `404` for a missing machine or user (`TARGET_NOT_FOUND`).
+Other rejected client requests use `CORE_REQUEST_REJECTED` except conflicts and
+timeouts. Connection failures before sending the request and HTTP `503` use
+`CORE_SERVICE_UNAVAILABLE`. A timeout or interrupted exchange after sending the
+request can return `PROPOSAL_OUTCOME_UNCERTAIN`: the proposal may already exist.
+An invalid confirmation uses `CORE_SERVICE_INVALID_RESPONSE` and also requires
+checking proposal status before trying again. Proposal POSTs have no application
+retry. These errors are MCP tool errors with `isError: true`.
+
+### Core REST configuration
 
 | Environment variable | Spring property | Default |
 |---|---|---|
@@ -134,7 +176,9 @@ before contacting Core Service. The diagnostic `ping` works independently.
 | `CORE_SERVICE_CONNECT_TIMEOUT` | `core-service.connect-timeout` | `2s` |
 | `CORE_SERVICE_READ_TIMEOUT` | `core-service.read-timeout` | `3s` |
 
-The REST client reads `GET /machines` once per device error request.
+The inventory and proposal clients share the REST configuration. The inventory
+client reads `GET /machines` once per device error request and the proposal client
+sends `POST /proposals` after the local check.
 
 ### Check with MCP Inspector
 
@@ -143,6 +187,9 @@ Streamable HTTP, enter `http://127.0.0.1:8083/mcp`, and connect. List the tools
 and run `ping`. Wait for `/actuator/health/readiness` to return HTTP 200 before
 sending the data queries above. Inspect the structured content for successful
 calls and the tool error for an invalid timestamp or missing building.
+To exercise the proposal tools, use an isolated Core Service test environment and
+known test IDs. Check for `PENDING` in the structured response and verify the
+proposal in Core Service before repeating the request.
 
 ## Testing
 
@@ -162,5 +209,7 @@ Faults and replay delays are injected by a test-only booking store.
 
 The broker tests cover event projection, validation, deduplication, retry and
 offset commits, context restart, group rebalance, the Actuator endpoints and
-the MCP ping. The graceful group rebalance uses a temporary test consumer.
+the MCP tools. A local HTTP server simulates Core Service, including proposal
+creation, conflicts, and two concurrent requests for the same target. The
+graceful group rebalance uses a temporary test consumer.
 Abrupt session loss and broker outage are outside this integration suite.

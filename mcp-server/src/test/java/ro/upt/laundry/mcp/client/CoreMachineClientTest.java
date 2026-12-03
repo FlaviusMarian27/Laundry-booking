@@ -81,8 +81,8 @@ class CoreMachineClientTest {
         });
         server.start();
         try {
-            var client = new CoreMachineClient("http://127.0.0.1:" + server.getAddress().getPort(),
-                    Duration.ofSeconds(2), Duration.ofMillis(500));
+            var client = new CoreMachineClient(new CoreRestConfiguration().coreRestClient(
+                    "http://127.0.0.1:" + server.getAddress().getPort(), Duration.ofSeconds(2), Duration.ofMillis(500)));
             assertThatThrownBy(client::listMachines)
                     .isInstanceOf(CoreMachineClient.InventoryException.class)
                     .hasMessageStartingWith("CORE_SERVICE_UNAVAILABLE:");
@@ -94,6 +94,7 @@ class CoreMachineClientTest {
     }
 
     private static CoreMachineClient client(String baseUrl) {
-        return new CoreMachineClient(baseUrl, Duration.ofSeconds(1), Duration.ofSeconds(2));
+        return new CoreMachineClient(new CoreRestConfiguration()
+                .coreRestClient(baseUrl, Duration.ofSeconds(1), Duration.ofSeconds(2)));
     }
 }

@@ -1,16 +1,13 @@
 package ro.upt.laundry.mcp.client;
 
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
-import java.net.http.HttpClient;
-import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -23,13 +20,8 @@ public class CoreMachineClient {
 
     private final RestClient restClient;
 
-    public CoreMachineClient(@Value("${core-service.base-url}") String baseUrl,
-                             @Value("${core-service.connect-timeout}") Duration connectTimeout,
-                             @Value("${core-service.read-timeout}") Duration readTimeout) {
-        var httpClient = HttpClient.newBuilder().connectTimeout(connectTimeout).build();
-        var requestFactory = new JdkClientHttpRequestFactory(httpClient);
-        requestFactory.setReadTimeout(readTimeout);
-        restClient = RestClient.builder().baseUrl(baseUrl).requestFactory(requestFactory).build();
+    public CoreMachineClient(@Qualifier("coreRestClient") RestClient restClient) {
+        this.restClient = restClient;
     }
 
     public List<Machine> listMachines() {

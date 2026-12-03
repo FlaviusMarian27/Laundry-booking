@@ -26,6 +26,7 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.kafka.test.EmbeddedKafkaKraftBroker;
 import ro.upt.laundry.mcp.McpServerApplication;
 import ro.upt.laundry.mcp.client.CoreInventoryStub;
+import ro.upt.laundry.mcp.client.CoreInventoryStub.Response;
 import ro.upt.laundry.mcp.model.BookingView;
 import ro.upt.laundry.mcp.model.BookingView.Status;
 import ro.upt.laundry.mcp.model.DeviceView;
@@ -38,6 +39,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.net.URI;
+import java.math.BigInteger;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -154,7 +156,9 @@ class KafkaIntegrationTest {
                 assertToolsListed(mcp);
                 assertPing(mcp);
                 assertReadToolsUnready(mcp);
+                assertProposalToolsUnready(mcp);
                 assertThat(core.requests()).isZero();
+                assertThat(core.proposalRequests()).isEmpty();
             } finally {
                 bookings.release.countDown();
             }
@@ -166,6 +170,7 @@ class KafkaIntegrationTest {
             assertPing(mcp);
             assertReadToolResults(mcp);
             assertReadToolErrors(mcp, core);
+            assertProposalTools(mcp, context, core);
             awaitOffset(historyEnd);
             long devicesEnd = send(DEVICES, 3, event("maintenance.closed", 1, """
                     {"machineId":3,"closedAt":"2026-11-17T12:00:00Z"}
@@ -217,6 +222,7 @@ class KafkaIntegrationTest {
             McpSession mcp = openMcp(context);
             assertPing(mcp);
             assertReadToolsUnready(mcp);
+            assertProposalToolsUnready(mcp);
         }
     }
 
@@ -403,23 +409,43 @@ class KafkaIntegrationTest {
     private static void assertToolsListed(McpSession session) throws Exception {
         Map<String, JsonNode> tools = new HashMap<>();
         session.request("tools/list", Map.of()).path("tools").forEach(tool -> tools.put(tool.path("name").asText(), tool));
-        assertThat(tools.keySet()).containsExactlyInAnyOrder("ping", "get_bookings", "get_noshows", "get_device_errors");
+        assertThat(tools.keySet()).containsExactlyInAnyOrder("ping", "get_bookings", "get_noshows",
+                "get_device_errors", "propose_maintenance", "propose_penalty");
         assertSchema(tools.get("get_bookings"), "bookings", "since");
         assertSchema(tools.get("get_noshows"), "noShows", "since");
         assertSchema(tools.get("get_device_errors"), "deviceErrors", "since", "building");
+        JsonNode maintenance = tools.get("propose_maintenance");
+        JsonNode penalty = tools.get("propose_penalty");
+        assertRequired(maintenance.path("inputSchema"), "device_id", "reason", "severity");
+        assertRequired(penalty.path("inputSchema"), "user_id", "reason");
+        assertThat(maintenance.path("inputSchema").path("properties").path("device_id").path("type").asText())
+                .isEqualTo("integer");
+        assertThat(penalty.path("inputSchema").path("properties").path("user_id").path("type").asText())
+                .isEqualTo("integer");
+        List<String> severities = new ArrayList<>();
+        maintenance.path("inputSchema").path("properties").path("severity").path("enum")
+                .forEach(value -> severities.add(value.asText()));
+        assertThat(severities).containsExactlyInAnyOrder("LOW", "MEDIUM", "HIGH");
+        for (JsonNode proposal : List.of(maintenance, penalty)) {
+            assertThat(proposal.path("outputSchema").path("properties").has("proposalId")).isTrue();
+        }
     }
 
     private static void assertSchema(JsonNode tool, String outputField, String... required) {
         var schema = tool.path("inputSchema");
-        List<String> fields = new ArrayList<>();
-        schema.path("required").forEach(field -> fields.add(field.asText()));
-        assertThat(fields).containsExactlyInAnyOrder(required);
-        assertThat(schema.path("properties").size()).isEqualTo(required.length);
+        assertRequired(schema, required);
         for (String field : required) {
             assertThat(schema.path("properties").path(field).path("type").asText()).isEqualTo("string");
         }
         assertThat(tool.path("outputSchema").path("properties").path(outputField).path("type").asText())
                 .isEqualTo("array");
+    }
+
+    private static void assertRequired(JsonNode schema, String... required) {
+        List<String> fields = new ArrayList<>();
+        schema.path("required").forEach(field -> fields.add(field.asText()));
+        assertThat(fields).containsExactlyInAnyOrder(required);
+        assertThat(schema.path("properties").size()).isEqualTo(required.length);
     }
 
     private static void assertReadToolsUnready(McpSession session) throws Exception {
@@ -428,6 +454,113 @@ class KafkaIntegrationTest {
         }
         assertToolError(session.call("get_device_errors", Map.of("since", TOOL_SINCE, "building", "Wing B")),
                 "READ_MODEL_NOT_READY:");
+    }
+
+    private static void assertProposalToolsUnready(McpSession session) throws Exception {
+        assertToolError(session.call("propose_maintenance",
+                Map.of("device_id", 3, "reason", "Faults", "severity", "HIGH")), "READ_MODEL_NOT_READY:");
+        assertToolError(session.call("propose_penalty",
+                Map.of("user_id", 7, "reason", "No-shows")), "READ_MODEL_NOT_READY:");
+    }
+
+    private void assertProposalTools(McpSession session, ConfigurableApplicationContext context,
+                                     CoreInventoryStub core) throws Exception {
+        var maintenance = Map.<String, Object>of("device_id", 3, "reason", "  Faults  ", "severity", "HIGH");
+        var penalty = Map.<String, Object>of("user_id", 7, "reason", "No-shows");
+        assertToolError(session.call("propose_maintenance", Map.of("device_id", 3, "reason", "Faults")),
+                "input validation failed", "severity");
+        assertToolError(session.call("propose_maintenance",
+                Map.of("device_id", 3, "reason", "Faults", "severity", "CRITICAL")), "input validation failed");
+        assertToolError(session.call("propose_penalty", Map.of("reason", "No-shows")),
+                "input validation failed", "user_id");
+        assertToolError(session.call("propose_penalty", Map.of("user_id", 0, "reason", "No-shows")),
+                "INVALID_ARGUMENT: user_id");
+        assertToolError(session.call("propose_penalty",
+                Map.of("user_id", new BigInteger("9223372036854775808"), "reason", "No-shows")),
+                "INVALID_ARGUMENT: user_id");
+        assertToolError(session.call("propose_penalty", Map.of("user_id", 7, "reason", " ")),
+                "INVALID_ARGUMENT: reason");
+        assertThat(core.proposalRequests()).isEmpty();
+
+        core.respondToProposals(body -> new Response(201, confirmed(99, "MAINTENANCE", 3, "Faults", "HIGH")));
+        assertProposalResult(session.call("propose_maintenance", maintenance), 99, "MAINTENANCE", 3, "Faults", "HIGH");
+        core.respondToProposals(body -> new Response(201, confirmed(100, "PENALTY", 7, "No-shows", "MEDIUM")));
+        assertProposalResult(session.call("propose_penalty", penalty), 100, "PENALTY", 7, "No-shows", "MEDIUM");
+        assertThat(core.proposalRequests().stream().map(JSON::readTree).toList()).containsExactly(
+                JSON.readTree("""
+                        {"kind":"MAINTENANCE","targetId":3,"reason":"Faults","severity":"HIGH"}
+                        """),
+                JSON.readTree("""
+                        {"kind":"PENALTY","targetId":7,"reason":"No-shows"}
+                        """));
+        var store = context.getBean(ProposalStore.class);
+        assertThat(store.findById(99L)).isEmpty();
+        assertThat(store.findById(100L)).isEmpty();
+
+        core.respondToProposals(body -> new Response(409, "{\"detail\":\"private-marker\"}"));
+        assertToolError(session.call("propose_maintenance", maintenance), "PROPOSAL_CONFLICT:");
+        assertThat(core.proposalRequests()).hasSize(3);
+
+        send(PROPOSALS, 99, event("proposal.created", 1, """
+                {"proposalId":99,"kind":"MAINTENANCE","targetId":3,"reason":"Faults","severity":"HIGH","status":"PENDING"}
+                """));
+        await().atMost(WAIT).untilAsserted(() -> assertThat(store.findById(99L)).get()
+                .extracting(ProposalView::status).isEqualTo(ProposalView.Status.PENDING));
+        assertToolError(session.call("propose_maintenance", maintenance), "LOCAL_PENDING_PROPOSAL:");
+        assertThat(core.proposalRequests()).hasSize(3);
+
+        core.respondToProposals(body -> new Response(404, "{}"));
+        assertToolError(session.call("propose_penalty", Map.of("user_id", 999, "reason", "No-shows")),
+                "TARGET_NOT_FOUND:");
+        assertConcurrentProposalConflict(session, openMcp(context), core);
+    }
+
+    private static void assertConcurrentProposalConflict(McpSession first, McpSession second,
+                                                         CoreInventoryStub core) throws Exception {
+        var entered = new CountDownLatch(2);
+        var winners = new AtomicInteger();
+        core.respondToProposals(body -> {
+            entered.countDown();
+            try {
+                if (!entered.await(2, TimeUnit.SECONDS)) {
+                    return new Response(503, "{}");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return new Response(503, "{}");
+            }
+            return winners.getAndIncrement() == 0
+                    ? new Response(201, confirmed(101, "PENALTY", 8, "No-shows", "MEDIUM"))
+                    : new Response(409, "{}");
+        });
+        int requests = core.proposalRequests().size();
+        var arguments = Map.<String, Object>of("user_id", 8, "reason", "No-shows");
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var one = workers.submit(() -> first.call("propose_penalty", arguments));
+            var two = workers.submit(() -> second.call("propose_penalty", arguments));
+            var results = List.of(one.get(6, TimeUnit.SECONDS), two.get(6, TimeUnit.SECONDS));
+            assertThat(results).filteredOn(result -> !result.path("isError").asBoolean()).singleElement()
+                    .satisfies(result -> assertProposalResult(result, 101, "PENALTY", 8, "No-shows", "MEDIUM"));
+            assertThat(results).filteredOn(result -> result.path("isError").asBoolean()).singleElement()
+                    .satisfies(result -> assertToolError(result, "PROPOSAL_CONFLICT:"));
+        }
+        assertThat(core.proposalRequests()).hasSize(requests + 2);
+    }
+
+    private static void assertProposalResult(JsonNode result, long id, String kind, long target,
+                                             String reason, String severity) {
+        assertThat(result.path("isError").asBoolean()).as(result.toString()).isFalse();
+        assertThat(result.path("structuredContent")).isEqualTo(JSON.readTree("""
+                {"proposalId":%d,"kind":"%s","targetId":%d,"reason":"%s","severity":"%s","status":"PENDING",
+                 "createdAt":"2026-11-15T18:00:00Z"}
+                """.formatted(id, kind, target, reason, severity)));
+    }
+
+    private static String confirmed(long id, String kind, long target, String reason, String severity) {
+        return """
+                {"id":%d,"kind":"%s","targetId":%d,"reason":"%s","severity":"%s","status":"PENDING",
+                 "createdAt":"2026-11-15T18:00:00Z"}
+                """.formatted(id, kind, target, reason, severity);
     }
 
     private static void assertReadToolResults(McpSession session) throws Exception {
