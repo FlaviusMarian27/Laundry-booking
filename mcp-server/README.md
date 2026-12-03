@@ -41,7 +41,32 @@ rebuild from retained events and cannot restore history already removed by Kafka
 
 `/actuator/health/liveness` tracks application liveness independently. The MCP
 endpoint and diagnostic ping remain available during replay. Tools that depend
-on the local read model can use `ReplayProgress.isReady()` to gate access.
+on the local read model can use the readiness checks in `ReadModelQueries`.
+
+## Local queries
+
+- Bookings use `createdAt >= since` for all statuses.
+- No-shows use `noShowAt >= since` for bookings that recorded a no-show, including
+  bookings whose current status changed.
+- Faults use `reportedAt >= since`. The filtered overload accepts machine IDs
+  from the caller. An empty set matches no machines. The unfiltered overload
+  includes every machine. A future caller can resolve buildings via Core
+  Service's `GET /machines`.
+- A pending-proposal lookup matches the proposal kind and target ID. It serves
+  as a local advisory check. Core Service enforces uniqueness when accepting
+  proposals.
+
+All time comparisons use UTC instants and inclusive boundaries. Temporal query
+results are unmodifiable lists ordered by the relevant timestamp and then by ID, both
+ascending. Filtering covers only data available in the local projection, whose
+reconstruction depends on retained Kafka history.
+
+Each query checks readiness before and after collecting its result and throws
+`IllegalStateException` if either check fails. Store entries are immutable and
+ConcurrentHashMap traversal is weakly consistent. A result can reflect updates
+from different instants. The checks cannot detect a transient readiness change
+between them or a change after the final check. They offer no atomic snapshot
+across entries or topics.
 
 ## Testing
 
