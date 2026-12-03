@@ -25,6 +25,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.kafka.test.EmbeddedKafkaKraftBroker;
 import ro.upt.laundry.mcp.McpServerApplication;
+import ro.upt.laundry.mcp.client.CoreInventoryStub;
 import ro.upt.laundry.mcp.model.BookingView;
 import ro.upt.laundry.mcp.model.BookingView.Status;
 import ro.upt.laundry.mcp.model.DeviceView;
@@ -33,6 +34,7 @@ import ro.upt.laundry.mcp.store.BookingStore;
 import ro.upt.laundry.mcp.store.DeviceStore;
 import ro.upt.laundry.mcp.store.FeedbackStore;
 import ro.upt.laundry.mcp.store.ProposalStore;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.net.URI;
@@ -40,6 +42,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -60,6 +64,7 @@ class KafkaIntegrationTest {
     private static final String DEVICES = "devices.events";
     private static final String FEEDBACK = "feedback.events";
     private static final String PROPOSALS = "proposals.events";
+    private static final String TOOL_SINCE = "2026-11-15T18:00:00Z";
     private static final Duration WAIT = Duration.ofSeconds(25);
     private static final EmbeddedKafkaKraftBroker BROKER = new EmbeddedKafkaKraftBroker(1, 2);
     private static final JsonMapper JSON = JsonMapper.builder().build();
@@ -129,8 +134,12 @@ class KafkaIntegrationTest {
         send(PROPOSALS, 9, decision("proposal.approved", 9));
         long proposalsEnd = send(PROPOSALS, 10, decision("proposal.rejected", 10)) + 1;
 
-        try (var context = startApp(41)) {
+        try (var core = new CoreInventoryStub(); var context = startApp(41, core.baseUrl())) {
+            core.respond(200, """
+                    [{"id":3,"name":"Washer 03","building":"Wing B","type":"WASHER","status":"AVAILABLE"}]
+                    """);
             var bookings = context.getBean(TestBookingStore.class);
+            McpSession mcp;
             try {
                 assertThat(bookings.entered.await(20, TimeUnit.SECONDS)).isTrue();
                 await().atMost(WAIT).untilAsserted(() -> {
@@ -141,7 +150,11 @@ class KafkaIntegrationTest {
                 assertHealth(context, "readiness", 503, "OUT_OF_SERVICE");
                 assertHealth(context, "", 503, "OUT_OF_SERVICE");
                 assertHealth(context, "liveness", 200, "UP");
-                assertPing(context);
+                mcp = openMcp(context);
+                assertToolsListed(mcp);
+                assertPing(mcp);
+                assertReadToolsUnready(mcp);
+                assertThat(core.requests()).isZero();
             } finally {
                 bookings.release.countDown();
             }
@@ -150,7 +163,9 @@ class KafkaIntegrationTest {
             assertHealth(context, "", 200, "UP");
             assertHealth(context, "readiness", 200, "UP");
             assertHealth(context, "liveness", 200, "UP");
-            assertPing(context);
+            assertPing(mcp);
+            assertReadToolResults(mcp);
+            assertReadToolErrors(mcp, core);
             awaitOffset(historyEnd);
             long devicesEnd = send(DEVICES, 3, event("maintenance.closed", 1, """
                     {"machineId":3,"closedAt":"2026-11-17T12:00:00Z"}
@@ -199,7 +214,9 @@ class KafkaIntegrationTest {
                     .containsExactlyInAnyOrder(50L, 53L, 66L);
             assertHealth(context, "", 503, "OUT_OF_SERVICE");
             assertHealth(context, "liveness", 200, "UP");
-            assertPing(context);
+            McpSession mcp = openMcp(context);
+            assertPing(mcp);
+            assertReadToolsUnready(mcp);
         }
     }
 
@@ -296,11 +313,16 @@ class KafkaIntegrationTest {
     }
 
     private ConfigurableApplicationContext startApp(long gateId) {
+        return startApp(gateId, "http://127.0.0.1:0");
+    }
+
+    private ConfigurableApplicationContext startApp(long gateId, String coreUrl) {
         return new SpringApplicationBuilder(McpServerApplication.class, FaultInjection.class).run(
                 "--server.port=0",
                 "--spring.kafka.bootstrap-servers=" + BROKER.getBrokersAsString(),
                 "--spring.kafka.listener.poll-timeout=200ms",
                 "--mcp.kafka.namespace=" + namespace,
+                "--core-service.base-url=" + coreUrl,
                 "--test.replay-gate-id=" + gateId,
                 "--spring.main.banner-mode=off");
     }
@@ -359,27 +381,142 @@ class KafkaIntegrationTest {
         assertThat(JSON.readTree(response.body()).get("status").asText()).isEqualTo(status);
     }
 
-    private static void assertPing(ConfigurableApplicationContext context) throws Exception {
+    private static McpSession openMcp(ConfigurableApplicationContext context) throws Exception {
         var initialized = mcp(context, """
                 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26",
                  "capabilities":{},"clientInfo":{"name":"integration-test","version":"1"}}}
                 """, null, null);
         assertThat(initialized.statusCode()).isEqualTo(200);
         String session = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow();
-        String responseJson = initialized.body().strip();
-        if (!responseJson.startsWith("{")) {
-            responseJson = responseJson.lines().filter(line -> line.startsWith("data:"))
-                    .findFirst().orElseThrow().substring(5);
-        }
-        String protocol = JSON.readTree(responseJson).path("result").path("protocolVersion").asText();
+        String protocol = rpcResponse(initialized).path("result").path("protocolVersion").asText();
         assertThat(protocol).isNotBlank();
         assertThat(mcp(context, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
                 session, protocol).statusCode()).isEqualTo(202);
-        var ping = mcp(context, """
-                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping","arguments":{}}}
-                """, session, protocol);
-        assertThat(ping.statusCode()).isEqualTo(200);
-        assertThat(ping.body()).contains("Laundry MCP Server is operational.");
+        return new McpSession(context, session, protocol);
+    }
+
+    private static void assertPing(McpSession session) throws Exception {
+        assertThat(session.call("ping", Map.of()).path("content").get(0).path("text").asText())
+                .isEqualTo("Laundry MCP Server is operational.");
+    }
+
+    private static void assertToolsListed(McpSession session) throws Exception {
+        Map<String, JsonNode> tools = new HashMap<>();
+        session.request("tools/list", Map.of()).path("tools").forEach(tool -> tools.put(tool.path("name").asText(), tool));
+        assertThat(tools.keySet()).containsExactlyInAnyOrder("ping", "get_bookings", "get_noshows", "get_device_errors");
+        assertSchema(tools.get("get_bookings"), "bookings", "since");
+        assertSchema(tools.get("get_noshows"), "noShows", "since");
+        assertSchema(tools.get("get_device_errors"), "deviceErrors", "since", "building");
+    }
+
+    private static void assertSchema(JsonNode tool, String outputField, String... required) {
+        var schema = tool.path("inputSchema");
+        List<String> fields = new ArrayList<>();
+        schema.path("required").forEach(field -> fields.add(field.asText()));
+        assertThat(fields).containsExactlyInAnyOrder(required);
+        assertThat(schema.path("properties").size()).isEqualTo(required.length);
+        for (String field : required) {
+            assertThat(schema.path("properties").path(field).path("type").asText()).isEqualTo("string");
+        }
+        assertThat(tool.path("outputSchema").path("properties").path(outputField).path("type").asText())
+                .isEqualTo("array");
+    }
+
+    private static void assertReadToolsUnready(McpSession session) throws Exception {
+        for (String tool : List.of("get_bookings", "get_noshows")) {
+            assertToolError(session.call(tool, Map.of("since", TOOL_SINCE)), "READ_MODEL_NOT_READY:");
+        }
+        assertToolError(session.call("get_device_errors", Map.of("since", TOOL_SINCE, "building", "Wing B")),
+                "READ_MODEL_NOT_READY:");
+    }
+
+    private static void assertReadToolResults(McpSession session) throws Exception {
+        var bookings = structured(session.call("get_bookings", Map.of("since", "2026-11-15T20:00:00+02:00")), "bookings");
+        List<Long> bookingIds = new ArrayList<>();
+        bookings.forEach(booking -> bookingIds.add(booking.path("bookingId").asLong()));
+        assertThat(bookingIds).containsExactly(41L, 42L, 43L);
+        assertThat(bookings.get(0).path("createdAt").asText()).isEqualTo(TOOL_SINCE);
+        assertThat(bookings.get(0).has("cancelledAt")).isFalse();
+        assertThat(bookings.get(0).has("noShowAt")).isFalse();
+
+        var noShows = structured(session.call("get_noshows", Map.of("since", TOOL_SINCE)), "noShows");
+        assertThat(noShows.size()).isEqualTo(1);
+        assertThat(noShows.get(0).path("bookingId").asLong()).isEqualTo(43L);
+        assertThat(noShows.get(0).path("noShowAt").asText()).isEqualTo(TOOL_SINCE);
+
+        var errors = structured(session.call("get_device_errors",
+                Map.of("since", "2026-11-15T18:20:00Z", "building", "  wing b  ")), "deviceErrors");
+        assertThat(errors.size()).isEqualTo(1);
+        assertThat(errors.get(0)).isEqualTo(JSON.readTree("""
+                {"faultId":15,"machineId":3,"machineName":"Washer 03","building":"Wing B",
+                 "reportedBy":7,"description":"Water does not drain","reportedAt":"2026-11-15T18:20:00Z"}
+                """));
+        assertThat(structured(session.call("get_device_errors",
+                Map.of("since", TOOL_SINCE, "building", "missing")), "deviceErrors").size()).isZero();
+        assertThat(structured(session.call("get_bookings", Map.of("since", "2026-11-16T00:00:00Z")),
+                "bookings").size()).isZero();
+    }
+
+    private static void assertReadToolErrors(McpSession session, CoreInventoryStub core) throws Exception {
+        assertToolError(session.call("get_bookings", Map.of()), "input validation failed", "since");
+        assertToolError(session.call("get_noshows", Map.of("since", "2026-11-15T18:00:00")),
+                "INVALID_ARGUMENT: since");
+        int requests = core.requests();
+        assertToolError(session.call("get_device_errors", Map.of("since", TOOL_SINCE)),
+                "input validation failed", "building");
+        Map<String, Object> nullBuilding = new HashMap<>();
+        nullBuilding.put("since", TOOL_SINCE);
+        nullBuilding.put("building", null);
+        assertToolError(session.call("get_device_errors", nullBuilding), "input validation failed", "building");
+        assertToolError(session.call("get_device_errors", Map.of("since", TOOL_SINCE, "building", 123)),
+                "input validation failed", "building");
+        assertToolError(session.call("get_device_errors", Map.of("since", TOOL_SINCE, "building", "  ")),
+                "INVALID_ARGUMENT: building");
+        assertThat(core.requests()).isEqualTo(requests);
+
+        core.respond(200, "{private-marker");
+        var arguments = Map.<String, Object>of("since", TOOL_SINCE, "building", "Wing B");
+        assertToolError(session.call("get_device_errors", arguments), "CORE_SERVICE_INVALID_RESPONSE:");
+        core.respond(503, "{\"message\":\"private-marker\"}");
+        assertToolError(session.call("get_device_errors", arguments), "CORE_SERVICE_UNAVAILABLE:");
+    }
+
+    private static JsonNode structured(JsonNode result, String field) {
+        assertThat(result.path("isError").asBoolean()).as(result.toString()).isFalse();
+        JsonNode values = result.path("structuredContent").path(field);
+        assertThat(values.isArray()).as(result.toString()).isTrue();
+        return values;
+    }
+
+    private static void assertToolError(JsonNode result, String... message) {
+        assertThat(result.path("isError").asBoolean()).as(result.toString()).isTrue();
+        assertThat(result.path("structuredContent").isMissingNode()).isTrue();
+        assertThat(result.path("content").get(0).path("text").asText()).contains(message)
+                .doesNotContain("private-marker", "127.0.0.1");
+    }
+
+    private static JsonNode rpcResponse(HttpResponse<String> response) {
+        String json = response.body().strip();
+        if (!json.startsWith("{")) {
+            json = json.lines().filter(line -> line.startsWith("data:"))
+                    .findFirst().orElseThrow().substring(5);
+        }
+        return JSON.readTree(json);
+    }
+
+    private record McpSession(ConfigurableApplicationContext context, String sessionId, String protocol) {
+        JsonNode call(String tool, Map<String, Object> arguments) throws Exception {
+            return request("tools/call", Map.of("name", tool, "arguments", arguments));
+        }
+
+        JsonNode request(String method, Map<String, Object> params) throws Exception {
+            String json = JSON.writeValueAsString(Map.of("jsonrpc", "2.0", "id", 2, "method", method, "params", params));
+            var response = mcp(context, json, sessionId, protocol);
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+            JsonNode result = rpcResponse(response).path("result");
+            assertThat(result.isObject()).as(response.body()).isTrue();
+            return result;
+        }
     }
 
     private static HttpResponse<String> mcp(ConfigurableApplicationContext context, String json,

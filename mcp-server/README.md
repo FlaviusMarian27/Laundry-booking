@@ -68,6 +68,82 @@ from different instants. The checks cannot detect a transient readiness change
 between them or a change after the final check. They offer no atomic snapshot
 across entries or topics.
 
+## MCP tools
+
+The server exposes Streamable HTTP at `http://127.0.0.1:8083/mcp`.
+
+| Tool | Required arguments | Structured response |
+|---|---|---|
+| `ping` | None | Diagnostic text |
+| `get_bookings` | `since` | `{ "bookings": [...] }`, filtered by creation time across all statuses |
+| `get_noshows` | `since` | `{ "noShows": [...] }`, filtered by recorded no-show time |
+| `get_device_errors` | `since`, `building` | `{ "deviceErrors": [...] }`, filtered by report time and building |
+
+`since` must be an ISO 8601 timestamp with an explicit UTC offset or `Z`.
+The lower bound is inclusive. `building` must be non-blank. The server
+compares the entire identifier after stripping surrounding whitespace, using
+locale-independent case normalization. Values such as `*` and `all` are
+literal identifiers. Fault results report the authoritative building value from
+Core Service's current inventory. A machine may have been in a different
+building when the fault was originally reported.
+
+Example `tools/call` requests after initializing the MCP session:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_bookings","arguments":{"since":"2026-11-15T20:00:00+02:00"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_noshows","arguments":{"since":"2026-11-15T18:00:00Z"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_device_errors","arguments":{"since":"2026-11-15T18:20:00Z","building":"Wing B"}}}
+```
+
+Example fault response, showing `result.structuredContent`:
+
+```json
+{
+  "deviceErrors": [
+    {
+      "faultId": 15,
+      "machineId": 3,
+      "machineName": "Washer 03",
+      "building": "Wing B",
+      "reportedBy": 7,
+      "description": "Water does not drain",
+      "reportedAt": "2026-11-15T18:20:00Z"
+    }
+  ]
+}
+```
+
+A valid query with no matches returns an empty array in its structured response.
+Booking results omit transition fields that have no recorded value.
+Tool errors use MCP `isError: true` and text. Schema failures report the
+invalid or missing parameter. Other validation failures use `INVALID_ARGUMENT`.
+`READ_MODEL_NOT_READY` means the local projection is unavailable.
+`CORE_SERVICE_UNAVAILABLE` indicates an HTTP or connectivity failure.
+`CORE_SERVICE_INVALID_RESPONSE` indicates invalid inventory data.
+`INTERNAL_ERROR` indicates an unexpected operation failure. Error messages
+exclude the inventory response body, internal URLs, and stack traces.
+
+All three data tools require readiness. Device errors also check readiness
+before contacting Core Service. The diagnostic `ping` works independently.
+
+### Core machine inventory
+
+| Environment variable | Spring property | Default |
+|---|---|---|
+| `CORE_SERVICE_URL` | `core-service.base-url` | `http://localhost:8081` |
+| `CORE_SERVICE_CONNECT_TIMEOUT` | `core-service.connect-timeout` | `2s` |
+| `CORE_SERVICE_READ_TIMEOUT` | `core-service.read-timeout` | `3s` |
+
+The REST client reads `GET /machines` once per device error request.
+
+### Check with MCP Inspector
+
+Start Core Service, Kafka and MCP Server locally. In MCP Inspector, select
+Streamable HTTP, enter `http://127.0.0.1:8083/mcp`, and connect. List the tools
+and run `ping`. Wait for `/actuator/health/readiness` to return HTTP 200 before
+sending the data queries above. Inspect the structured content for successful
+calls and the tool error for an invalid timestamp or missing building.
+
 ## Testing
 
 Run from this directory with Java 21. On Windows, run these commands in Git Bash.

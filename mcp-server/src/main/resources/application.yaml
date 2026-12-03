@@ -33,6 +33,8 @@ spring:
 
 core-service:
   base-url: ${CORE_SERVICE_URL:http://localhost:8081}
+  connect-timeout: ${CORE_SERVICE_CONNECT_TIMEOUT:2s}
+  read-timeout: ${CORE_SERVICE_READ_TIMEOUT:3s}
 
 management:
   endpoints:

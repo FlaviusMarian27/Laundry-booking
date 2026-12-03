@@ -84,9 +84,15 @@ public class ReadModelQueries {
         return result;
     }
 
-    private void requireReady() {
+    public void requireReady() {
         if (!replay.isReady()) {
-            throw new IllegalStateException("Local read model is not ready");
+            throw new NotReadyException();
+        }
+    }
+
+    public static final class NotReadyException extends IllegalStateException {
+        private NotReadyException() {
+            super("Local read model is not ready");
         }
     }
 }
