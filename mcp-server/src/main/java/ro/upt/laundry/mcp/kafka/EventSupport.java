@@ -53,8 +53,8 @@ public class EventSupport {
                         "Missing or invalid envelope fields");
             }
 
-            if (!UUID.fromString(event.eventId()).toString()
-                    .equalsIgnoreCase(event.eventId())) {
+            String canonicalEventId = UUID.fromString(event.eventId()).toString();
+            if (!canonicalEventId.equalsIgnoreCase(event.eventId())) {
                 throw new IllegalArgumentException("Invalid eventId");
             }
 
@@ -64,7 +64,9 @@ public class EventSupport {
                 return Optional.empty();
             }
 
-            return Optional.of(event);
+            return Optional.of(canonicalEventId.equals(event.eventId()) ? event
+                    : new EventEnvelope(canonicalEventId, event.type(), event.version(),
+                            event.occurredAt(), event.payload()));
 
         } catch (JacksonException | IllegalArgumentException e) {
             skip(record, "Invalid event envelope (" + e.getClass().getSimpleName() + ")");

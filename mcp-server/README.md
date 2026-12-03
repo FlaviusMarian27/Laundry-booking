@@ -6,6 +6,7 @@ Listeners skip malformed messages and unsupported schema versions during validat
 Unknown event types are ignored before binding their payloads to event classes.
 Each listener remembers successfully applied event IDs in memory. This deduplication
 assumes a single MCP Server instance and one consumer thread per listener.
+UUIDs are normalized before deduplication so letter case does not change event identity.
 
 Retryable listener exceptions receive up to three retries with a one-second delay
 between attempts. Spring Kafka's non-retryable exceptions go directly to recovery.
@@ -191,11 +192,25 @@ To exercise the proposal tools, use an isolated Core Service test environment an
 known test IDs. Check for `PENDING` in the structured response and verify the
 proposal in Core Service before repeating the request.
 
+### Trust boundaries
+
+The server binds to `127.0.0.1` by default. The MCP endpoint has no application-level
+authentication or authorization. Any process that can reach it can call its tools,
+including the proposal tools when the projection is ready. Readiness is an
+availability check. Keep the endpoint on a trusted network or behind an access
+control boundary before permitting remote clients.
+
+Free-text fields such as fault descriptions and proposal reasons are untrusted
+data. They can contain instruction-like text and are returned in structured fields.
+The MCP initialization instructions tell clients to treat these fields as data.
+The agent still has to enforce that separation when deciding whether to call a tool.
+
 ## Testing
 
 Run from this directory with Java 21. On Windows, run these commands in Git Bash.
 
 ```bash
+./mvnw -o clean verify
 ./mvnw test
 ./mvnw -Dtest=KafkaIntegrationTest test
 ./mvnw package
@@ -212,4 +227,64 @@ offset commits, context restart, group rebalance, the Actuator endpoints and
 the MCP tools. A local HTTP server simulates Core Service, including proposal
 creation, conflicts, and two concurrent requests for the same target. The
 graceful group rebalance uses a temporary test consumer.
-Abrupt session loss and broker outage are outside this integration suite.
+The suite also exercises a deleted offset range before reassignment, a dropped
+POST response after Core receives the request, and instruction-like text in a fault
+description. Abrupt session loss, broker outage recovery, and a retention reset
+while a partition remains assigned are outside this integration suite.
+
+## Validation and container preparation
+
+The Phase 6 Java 21 offline `clean verify` passed all 93 tests, including five
+embedded-Kafka tests, and produced the executable Spring Boot JAR. A loopback
+smoke test of the packaged JAR with Kafka listeners disabled verified liveness
+`200`, readiness `503`, MCP initialization, `tools/list` and `ping`.
+
+The embedded-broker tests use a local HTTP stand-in for Core Service. A separate
+Phase 6 run verified the real Core and MCP JARs on Java 21 with Kafka 3.9.0 and
+PostgreSQL 16.16. The temporary ports were bound to loopback only. Core's Flyway
+migrations 1 through 5 completed and seeded the synthetic inventory and users.
+Core returned HTTP 200 from `GET /machines` and HTTP 404 from
+`/actuator/health`. MCP liveness and readiness returned HTTP 200 after replay.
+
+The run verified these flows through the real HTTP and Kafka endpoints:
+
+- Core persisted a booking and a fault in PostgreSQL. MCP returned both from
+  Kafka projections and returned an empty fault list for a different building.
+- Core's scheduler marked another booking as a no-show. The isolated Core
+  process used its existing settings for a two-second grace period and a
+  500 ms polling delay. `get_noshows` returned the recorded no-show.
+- MCP created pending maintenance and penalty proposals. Core returned
+  HTTP 409 for one of two concurrent penalty requests. A later repeat was
+  blocked by the local pending projection after Kafka delivered the event.
+- Core approved maintenance, marked the machine under maintenance, cancelled
+  an eligible booking, closed maintenance, and rejected the penalty proposal.
+  MCP applied the corresponding events and returned the cancelled booking.
+- After restarting only MCP, readiness transitioned from HTTP 503 to 200.
+  Booking and fault results matched their pre-restart values, the pending
+  proposal still blocked duplicates, and MCP consumed a newly reported fault.
+
+This run used synthetic data and separate broker and database storage. The
+temporary processes and Docker resources were removed. The shared containers,
+mounts and restart counters were unchanged. All four topics were initialized.
+The live run did not submit feedback, approve a penalty, or test recovery from
+a real broker outage.
+
+Use Java 21 to run the executable Spring Boot JAR. The MCP port is `8083`
+(`MCP_SERVER_PORT`). The bind address is set by `MCP_SERVER_ADDRESS`. A container
+must listen on a container-reachable address when other containers need access.
+Use a private network or an authenticated gateway to restrict access before
+publishing the port. The MCP endpoint is `/mcp`.
+
+Set `KAFKA_BOOTSTRAP_SERVERS` to an address advertised to the MCP container
+(`kafka:19092` on the existing Compose network). The four topics must exist
+before the projection can become ready. Set `CORE_SERVICE_URL` to Core's
+reachable HTTP address and configure the existing connect and read timeouts as
+needed. MCP reads events from Kafka and calls Core over HTTP. It has no direct
+PostgreSQL connection.
+
+Use `/actuator/health/liveness` for process health and
+`/actuator/health/readiness` for request routing. Readiness depends on replay and
+known projection failures. It does not measure continuous broker connectivity
+or Core Service availability. Replay and deduplication use process memory.
+Broker retention can remove history needed to rebuild the projection. The
+single-instance design has no durable read model or cross-topic snapshot.

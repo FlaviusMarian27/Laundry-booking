@@ -11,6 +11,8 @@ import ro.upt.laundry.mcp.model.ProposalView.Severity;
 import ro.upt.laundry.mcp.model.ProposalView.Status;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.UncheckedIOException;
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.CountDownLatch;
@@ -127,6 +129,19 @@ class CoreProposalClientTest {
             } finally {
                 release.countDown();
             }
+        }
+    }
+
+    @Test
+    void interruptedResponseAfterThePostIsUncertainAndIsNotRetried() throws Exception {
+        try (var core = new CoreInventoryStub()) {
+            core.respondToProposals(body -> {
+                throw new UncheckedIOException(new IOException("private-marker"));
+            });
+            assertThatThrownBy(() -> client(core).create(MAINTENANCE))
+                    .hasMessageStartingWith("PROPOSAL_OUTCOME_UNCERTAIN:")
+                    .hasMessageNotContaining("private-marker");
+            assertThat(core.proposalRequests()).hasSize(1);
         }
     }
 
