@@ -22,12 +22,14 @@ spring:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     consumer:
       group-id: mcp-server
+      # Spring Kafka resolves the initial position before calling our rebalance listener.
       auto-offset-reset: earliest
       enable-auto-commit: false
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
     listener:
       ack-mode: record
+      idle-partition-event-interval: 1s
 
 core-service:
   base-url: ${CORE_SERVICE_URL:http://localhost:8081}
@@ -40,3 +42,8 @@ management:
   endpoint:
     health:
       show-details: never
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState,readModel

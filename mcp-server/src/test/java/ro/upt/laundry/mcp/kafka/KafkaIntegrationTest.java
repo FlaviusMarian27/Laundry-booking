@@ -1,0 +1,547 @@
+package ro.upt.laundry.mcp.kafka;
+
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+import org.springframework.kafka.test.EmbeddedKafkaKraftBroker;
+import ro.upt.laundry.mcp.McpServerApplication;
+import ro.upt.laundry.mcp.model.BookingView;
+import ro.upt.laundry.mcp.model.BookingView.Status;
+import ro.upt.laundry.mcp.model.DeviceView;
+import ro.upt.laundry.mcp.model.ProposalView;
+import ro.upt.laundry.mcp.store.BookingStore;
+import ro.upt.laundry.mcp.store.DeviceStore;
+import ro.upt.laundry.mcp.store.FeedbackStore;
+import ro.upt.laundry.mcp.store.ProposalStore;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+@Timeout(90)
+@ExtendWith(OutputCaptureExtension.class)
+class KafkaIntegrationTest {
+
+    private static final String BOOKINGS = "bookings.events";
+    private static final String DEVICES = "devices.events";
+    private static final String FEEDBACK = "feedback.events";
+    private static final String PROPOSALS = "proposals.events";
+    private static final Duration WAIT = Duration.ofSeconds(25);
+    private static final EmbeddedKafkaKraftBroker BROKER = new EmbeddedKafkaKraftBroker(1, 2);
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final HttpClient HTTP = HttpClient.newHttpClient();
+    private static KafkaProducer<String, String> producer;
+    private static Admin admin;
+
+    private String namespace;
+
+    @BeforeAll
+    static void startBroker() {
+        BROKER.brokerProperties(Map.of("auto.create.topics.enable", "false",
+                "group.initial.rebalance.delay.ms", "0", "offsets.topic.num.partitions", "3",
+                "transaction.state.log.replication.factor", "1",
+                "transaction.state.log.min.isr", "1", "transaction.state.log.num.partitions", "1"));
+        BROKER.afterPropertiesSet();
+        admin = Admin.create(Map.of("bootstrap.servers", BROKER.getBrokersAsString()));
+        producer = new KafkaProducer<>(Map.of("bootstrap.servers", BROKER.getBrokersAsString()),
+                new StringSerializer(), new StringSerializer());
+    }
+
+    @AfterAll
+    static void stopBroker() {
+        if (producer != null) {
+            producer.close(Duration.ofSeconds(5));
+        }
+        if (admin != null) {
+            admin.close(Duration.ofSeconds(5));
+        }
+        BROKER.destroy();
+    }
+
+    @BeforeEach
+    void createIsolatedTopics() {
+        namespace = "it-" + UUID.randomUUID() + "-";
+        BROKER.addTopics(topic(BOOKINGS), topic(DEVICES), topic(FEEDBACK), topic(PROPOSALS));
+    }
+
+    @Test
+    void rebuildsAllStoresFromHistoryAndAfterContextRestart() throws Exception {
+        sendBooking(41);
+        sendBooking(42);
+        sendBooking(43);
+        String started = event("booking.started", 1,
+                """
+                {"bookingId":41,"machineId":3,"userId":7,"startedAt":"2026-11-15T18:04:00Z"}
+                """);
+        send(BOOKINGS, 41, started);
+        send(BOOKINGS, 42, event("booking.cancelled", 1,
+                """
+                {"bookingId":42,"machineId":3,"userId":7,"reason":"maintenance"}
+                """));
+        long historyEnd = send(BOOKINGS, 43, event("booking.noshow", 1,
+                """
+                {"bookingId":43,"machineId":3,"userId":7,"startTime":"2026-11-15T18:00:00Z"}
+                """)) + 1;
+        send(DEVICES, 3, event("fault.reported", 1, """
+                {"faultId":15,"machineId":3,"reportedBy":7,"description":"Water does not drain",
+                 "reportedAt":"2026-11-15T18:20:00Z"}
+                """));
+        send(DEVICES, 3, event("maintenance.opened", 1, """
+                {"machineId":3,"proposalId":9,"openedAt":"2026-11-16T08:30:00Z"}
+                """));
+        long feedbackEnd = sendHistoricalFeedbackWithTrailingOffsetGap(21);
+        sendProposal(9);
+        sendProposal(10);
+        send(PROPOSALS, 9, decision("proposal.approved", 9));
+        long proposalsEnd = send(PROPOSALS, 10, decision("proposal.rejected", 10)) + 1;
+
+        try (var context = startApp(41)) {
+            var bookings = context.getBean(TestBookingStore.class);
+            try {
+                assertThat(bookings.entered.await(20, TimeUnit.SECONDS)).isTrue();
+                await().atMost(WAIT).untilAsserted(() -> {
+                    assertThat(context.getBean(DeviceStore.class).faultCount()).isEqualTo(1);
+                    assertThat(context.getBean(FeedbackStore.class).size()).isEqualTo(1);
+                    assertThat(context.getBean(ProposalStore.class).size()).isEqualTo(2);
+                });
+                assertHealth(context, "readiness", 503, "OUT_OF_SERVICE");
+                assertHealth(context, "", 503, "OUT_OF_SERVICE");
+                assertHealth(context, "liveness", 200, "UP");
+                assertPing(context);
+            } finally {
+                bookings.release.countDown();
+            }
+            awaitReady(context);
+            assertHistory(context, DeviceView.Status.MAINTENANCE);
+            assertHealth(context, "", 200, "UP");
+            assertHealth(context, "readiness", 200, "UP");
+            assertHealth(context, "liveness", 200, "UP");
+            assertPing(context);
+            awaitOffset(historyEnd);
+            long devicesEnd = send(DEVICES, 3, event("maintenance.closed", 1, """
+                    {"machineId":3,"closedAt":"2026-11-17T12:00:00Z"}
+                    """)) + 1;
+            await().atMost(WAIT).untilAsserted(() -> assertHistory(context, DeviceView.Status.AVAILABLE));
+            awaitOffset(DEVICES, devicesEnd);
+            awaitOffset(FEEDBACK, feedbackEnd - 1);
+            awaitOffset(PROPOSALS, proposalsEnd);
+        }
+        awaitOffset(historyEnd);
+        try (var restarted = startApp(-1)) {
+            awaitReady(restarted);
+            assertHistory(restarted, DeviceView.Status.AVAILABLE);
+        }
+    }
+
+    @Test
+    void filtersInvalidRecordsAndDeduplicatesThroughTheBroker() throws Exception {
+        try (var context = startApp(-1)) {
+            awaitReady(context);
+            var store = context.getBean(TestBookingStore.class);
+            String id = UUID.randomUUID().toString();
+            send(BOOKINGS, 50, event(id, "booking.created", 1, booking(50)));
+            send(BOOKINGS, 51, event(id, "booking.created", 1, booking(51)));
+            send(BOOKINGS, 52, event("booking.future", 2, "[]"));
+            awaitOffset(sendBooking(53) + 1);
+            assertThat(store.findById(50L)).isPresent();
+            assertThat(store.findById(51L)).isEmpty();
+            assertThat(store.findById(53L)).isPresent();
+            assertThat(store.attempts(50)).isEqualTo(1);
+            assertHealth(context, "readiness", 200, "UP");
+
+            assertCompromisedAfter(context, "{invalidJson", 60);
+            assertCompromisedAfter(context, null, 61);
+            assertCompromisedAfter(context, " \t", 62);
+            assertCompromisedAfter(context, event("booking.created", 2, booking(63)), 63);
+            assertCompromisedAfter(context, event("booking.created", 1, """
+                    {"bookingId":64,"machineId":3,"startTime":"2026-11-15T18:00:00Z",
+                     "endTime":"2026-11-15T19:30:00Z"}
+                    """), 64);
+            assertCompromisedAfter(context, event("booking.started", 1, """
+                    {"bookingId":65,"machineId":3,"userId":7,"startedAt":"2026-11-15T18:04:00Z"}
+                    """), 65);
+            awaitOffset(sendBooking(66) + 1);
+            assertThat(store.all()).extracting(BookingView::bookingId)
+                    .containsExactlyInAnyOrder(50L, 53L, 66L);
+            assertHealth(context, "", 503, "OUT_OF_SERVICE");
+            assertHealth(context, "liveness", 200, "UP");
+            assertPing(context);
+        }
+    }
+
+    @Test
+    void retriesTransientFailureAndRecoversAfterThreeRetries(CapturedOutput output) throws Exception {
+        try (var context = startApp(-1)) {
+            awaitReady(context);
+            var bookings = context.getBean(TestBookingStore.class);
+            bookings.failures.put(71L, 1);
+            bookings.failures.put(72L, Integer.MAX_VALUE);
+            long transientOffset = sendBooking(71);
+            awaitOffset(transientOffset + 1);
+            assertThat(bookings.attempts(71)).isEqualTo(2);
+            assertThat(bookings.findById(71L)).isPresent();
+            assertHealth(context, "readiness", 200, "UP");
+
+            long failedOffset = send(BOOKINGS, 72, event("booking.created", 1,
+                    booking(72).replace("acceptedExtraField", "privatePayloadMarker")));
+            awaitOffset(failedOffset + 1);
+            long subsequentOffset = sendBooking(73);
+            awaitOffset(subsequentOffset + 1);
+            assertThat(bookings.attempts(72)).isEqualTo(4);
+            assertThat(bookings.findById(72L)).isEmpty();
+            assertThat(bookings.findById(73L)).isPresent();
+            assertHealth(context, "readiness", 503, "OUT_OF_SERVICE");
+            assertHealth(context, "liveness", 200, "UP");
+            assertThat(output).contains("Skipping unrecoverable Kafka record [topic=" + topic(BOOKINGS)
+                            + ", partition=0, offset=" + failedOffset, "exception=java.lang.IllegalStateException")
+                    .doesNotContain("privatePayloadMarker", "privateExceptionMarker");
+        }
+    }
+
+    @Test
+    void resumesFromCheckpointAfterRealGroupRebalanceWhileStoresAreRead() throws Exception {
+        String historicalId = UUID.randomUUID().toString();
+        long history = send(BOOKINGS, 81, event(historicalId, "booking.created", 1, booking(81)));
+        String secondHistoricalId = UUID.randomUUID().toString();
+        send(BOOKINGS, 82, event(secondHistoricalId, "booking.created", 1, booking(82)), 1);
+        try (var context = startApp(-1)) {
+            var bookings = context.getBean(TestBookingStore.class);
+            awaitReady(context);
+            awaitOffset(history + 1);
+            assertThat(bookings.deliveries(historicalId)).isEqualTo(1);
+
+            long resumedBooking;
+            try (var peer = new KafkaConsumer<>(Map.of("bootstrap.servers", BROKER.getBrokersAsString(),
+                    "group.id", bookingGroup(), "auto.offset.reset", "earliest", "enable.auto.commit", false),
+                    new StringDeserializer(), new StringDeserializer())) {
+                peer.subscribe(List.of(topic(BOOKINGS)));
+                await().pollInSameThread().atMost(WAIT).until(() -> {
+                    peer.poll(Duration.ofMillis(200));
+                    return !peer.assignment().isEmpty();
+                });
+                await().atMost(WAIT).untilAsserted(() -> assertHealth(context, "readiness", 503, "OUT_OF_SERVICE"));
+                int partition = peer.assignment().iterator().next().partition();
+                resumedBooking = 81 + partition;
+                send(BOOKINGS, resumedBooking, event("booking.started", 1, """
+                        {"bookingId":%d,"machineId":3,"userId":7,"startedAt":"2026-11-15T18:04:00Z"}
+                        """.formatted(resumedBooking)), partition);
+            }
+
+            awaitReady(context);
+            await().atMost(WAIT).untilAsserted(() -> assertThat(bookings.findById(resumedBooking))
+                    .get().extracting(booking -> booking.status()).isEqualTo(Status.STARTED));
+            assertThat(bookings.deliveries(historicalId)).isEqualTo(1);
+            assertThat(bookings.deliveries(secondHistoricalId)).isEqualTo(1);
+
+            var feedback = context.getBean(FeedbackStore.class);
+            var reading = new CountDownLatch(1);
+            var updated = new CountDownLatch(1);
+            try (var executor = Executors.newSingleThreadExecutor()) {
+                var reader = executor.submit(() -> {
+                    reading.countDown();
+                    await().pollInSameThread().atMost(WAIT).untilAsserted(() -> {
+                        assertThat(bookings.findById(resumedBooking)).get().extracting(booking -> booking.status())
+                                .isEqualTo(Status.STARTED);
+                        assertThat(feedback.all()).doesNotContainNull();
+                        assertThat(updated.getCount()).isZero();
+                    });
+                });
+                try {
+                    assertThat(reading.await(5, TimeUnit.SECONDS)).isTrue();
+                    sendFeedback(85);
+                    awaitOffset(sendBooking(86) + 1);
+                    await().atMost(WAIT).until(() -> feedback.findById(85L).isPresent());
+                    assertThat(bookings.findById(86L)).isPresent();
+                } finally {
+                    updated.countDown();
+                }
+                reader.get(10, TimeUnit.SECONDS);
+            }
+            assertHealth(context, "readiness", 200, "UP");
+        }
+    }
+
+    private ConfigurableApplicationContext startApp(long gateId) {
+        return new SpringApplicationBuilder(McpServerApplication.class, FaultInjection.class).run(
+                "--server.port=0",
+                "--spring.kafka.bootstrap-servers=" + BROKER.getBrokersAsString(),
+                "--spring.kafka.listener.poll-timeout=200ms",
+                "--mcp.kafka.namespace=" + namespace,
+                "--test.replay-gate-id=" + gateId,
+                "--spring.main.banner-mode=off");
+    }
+
+    private static void awaitReady(ConfigurableApplicationContext context) {
+        await().atMost(WAIT).until(context.getBean(ReplayProgress.class)::isReady);
+        await().atMost(WAIT).untilAsserted(() -> assertHealth(context, "readiness", 200, "UP"));
+    }
+
+    private void awaitOffset(long nextOffset) {
+        awaitOffset(BOOKINGS, nextOffset);
+    }
+
+    private void awaitOffset(String topic, long nextOffset) {
+        await().atMost(WAIT).untilAsserted(() -> assertThat(admin.listConsumerGroupOffsets(group(topic))
+                .partitionsToOffsetAndMetadata().get(5, TimeUnit.SECONDS)
+                .get(new TopicPartition(topic(topic), 0))).isNotNull()
+                .satisfies(offset -> assertThat(offset.offset()).isGreaterThanOrEqualTo(nextOffset)));
+    }
+
+    private void assertCompromisedAfter(ConfigurableApplicationContext context, String value, long key) throws Exception {
+        awaitOffset(send(BOOKINGS, key, value) + 1);
+        assertHealth(context, "readiness", 503, "OUT_OF_SERVICE");
+    }
+
+    private static void assertHistory(ConfigurableApplicationContext context, DeviceView.Status deviceStatus) {
+        var bookings = context.getBean(BookingStore.class);
+        assertThat(bookings.findById(41L)).get().extracting(booking -> booking.status()).isEqualTo(Status.STARTED);
+        assertThat(bookings.findById(42L)).get().extracting(booking -> booking.status()).isEqualTo(Status.CANCELLED);
+        assertThat(bookings.findById(43L)).get().extracting(booking -> booking.status()).isEqualTo(Status.NO_SHOW);
+        var devices = context.getBean(DeviceStore.class);
+        assertThat(devices.allFaults()).singleElement().satisfies(fault -> {
+            assertThat(fault.faultId()).isEqualTo(15L);
+            assertThat(fault.description()).isEqualTo("Water does not drain");
+        });
+        assertThat(devices.findById(3L)).get().satisfies(device -> {
+            assertThat(device.status()).isEqualTo(deviceStatus);
+            assertThat(device.maintenanceProposalId()).isEqualTo(9L);
+            assertThat(device.maintenanceOpenedAt()).isNotNull();
+            assertThat(device.maintenanceClosedAt() != null).isEqualTo(deviceStatus == DeviceView.Status.AVAILABLE);
+        });
+        assertThat(context.getBean(FeedbackStore.class).findById(21L)).get()
+                .extracting(value -> value.message()).isEqualTo("Dryer takes too long");
+        var proposals = context.getBean(ProposalStore.class);
+        assertThat(proposals.findById(9L)).get().extracting(proposal -> proposal.status())
+                .isEqualTo(ProposalView.Status.APPROVED);
+        assertThat(proposals.findById(10L)).get().extracting(proposal -> proposal.status())
+                .isEqualTo(ProposalView.Status.REJECTED);
+    }
+
+    private static void assertHealth(ConfigurableApplicationContext context, String group, int code, String status)
+            throws Exception {
+        String path = group.isEmpty() ? "/actuator/health" : "/actuator/health/" + group;
+        var response = HTTP.send(request(context, path).GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).as(path + ": " + response.body()).isEqualTo(code);
+        assertThat(JSON.readTree(response.body()).get("status").asText()).isEqualTo(status);
+    }
+
+    private static void assertPing(ConfigurableApplicationContext context) throws Exception {
+        var initialized = mcp(context, """
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26",
+                 "capabilities":{},"clientInfo":{"name":"integration-test","version":"1"}}}
+                """, null, null);
+        assertThat(initialized.statusCode()).isEqualTo(200);
+        String session = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow();
+        String responseJson = initialized.body().strip();
+        if (!responseJson.startsWith("{")) {
+            responseJson = responseJson.lines().filter(line -> line.startsWith("data:"))
+                    .findFirst().orElseThrow().substring(5);
+        }
+        String protocol = JSON.readTree(responseJson).path("result").path("protocolVersion").asText();
+        assertThat(protocol).isNotBlank();
+        assertThat(mcp(context, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+                session, protocol).statusCode()).isEqualTo(202);
+        var ping = mcp(context, """
+                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping","arguments":{}}}
+                """, session, protocol);
+        assertThat(ping.statusCode()).isEqualTo(200);
+        assertThat(ping.body()).contains("Laundry MCP Server is operational.");
+    }
+
+    private static HttpResponse<String> mcp(ConfigurableApplicationContext context, String json,
+                                             String session, String protocol) throws Exception {
+        var request = request(context, "/mcp").header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream");
+        if (session != null) {
+            request.header("Mcp-Session-Id", session).header("MCP-Protocol-Version", protocol);
+        }
+        return HTTP.send(request.POST(HttpRequest.BodyPublishers.ofString(json)).build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static HttpRequest.Builder request(ConfigurableApplicationContext context, String path) {
+        int port = ((WebServerApplicationContext) context).getWebServer().getPort();
+        return HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .timeout(Duration.ofSeconds(5));
+    }
+
+    private long sendBooking(long id) throws Exception {
+        return send(BOOKINGS, id, event("booking.created", 1, booking(id)));
+    }
+
+    private void sendFeedback(long id) throws Exception {
+        send(FEEDBACK, id, feedback(id));
+    }
+
+    private long sendHistoricalFeedbackWithTrailingOffsetGap(long id) throws Exception {
+        String topic = topic(FEEDBACK);
+        long eventOffset;
+        try (var transactionalProducer = new KafkaProducer<>(
+                Map.of("bootstrap.servers", BROKER.getBrokersAsString(), "transactional.id", namespace + "history",
+                        "max.block.ms", 10000),
+                new StringSerializer(), new StringSerializer())) {
+            transactionalProducer.initTransactions();
+            transactionalProducer.beginTransaction();
+            eventOffset = transactionalProducer.send(new ProducerRecord<>(topic, 0, Long.toString(id), feedback(id)))
+                    .get(10, TimeUnit.SECONDS).offset();
+            transactionalProducer.commitTransaction();
+        }
+        TopicPartition partition = new TopicPartition(topic, 0);
+        long end = eventOffset + 2;
+        await().atMost(WAIT).untilAsserted(() -> assertThat(
+                admin.listOffsets(Map.of(partition, OffsetSpec.latest())).partitionResult(partition)
+                        .get(5, TimeUnit.SECONDS).offset())
+                .as("The transaction marker consumes an offset without producing an application record")
+                .isEqualTo(end));
+        return end;
+    }
+
+    private static String feedback(long id) {
+        return event("feedback.submitted", 1, """
+                {"feedbackId":%d,"userId":7,"message":"Dryer takes too long","submittedAt":"2026-11-15T20:00:00Z"}
+                """.formatted(id));
+    }
+
+    private void sendProposal(long id) throws Exception {
+        send(PROPOSALS, id, event("proposal.created", 1, """
+                {"proposalId":%d,"kind":"MAINTENANCE","targetId":3,"reason":"Repeated faults",
+                 "severity":"HIGH","status":"PENDING"}
+                """.formatted(id)));
+    }
+
+    private static String decision(String type, long id) {
+        return event(type, 1, """
+                {"proposalId":%d,"decidedBy":1,"decidedAt":"2026-11-16T08:30:00Z"}
+                """.formatted(id));
+    }
+
+    private static String booking(long id) {
+        return """
+                {"bookingId":%d,"machineId":3,"userId":7,"startTime":"2026-11-15T18:00:00Z",
+                 "endTime":"2026-11-15T19:30:00Z","acceptedExtraField":true}
+                """.formatted(id);
+    }
+
+    private static String event(String type, int version, String payload) {
+        return event(UUID.randomUUID().toString(), type, version, payload);
+    }
+
+    private static String event(String id, String type, int version, String payload) {
+        return """
+                {"eventId":"%s","type":"%s","version":%d,"occurredAt":"2026-11-15T18:00:00Z",
+                 "extraEnvelopeField":true,"payload":%s}
+                """.formatted(id, type, version, payload);
+    }
+
+    private long send(String topic, long key, String value) throws Exception {
+        return send(topic, key, value, 0);
+    }
+
+    private long send(String topic, long key, String value, int partition) throws Exception {
+        return producer.send(new ProducerRecord<>(topic(topic), partition, Long.toString(key), value))
+                .get(10, TimeUnit.SECONDS).offset();
+    }
+
+    private String topic(String topic) {
+        return namespace + topic;
+    }
+
+    private String bookingGroup() {
+        return group(BOOKINGS);
+    }
+
+    private String group(String topic) {
+        return namespace + "mcp-server-" + topic.substring(0, topic.indexOf('.'));
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class FaultInjection {
+        @Bean
+        @Primary
+        TestBookingStore testBookingStore(@Value("${test.replay-gate-id}") long gateId) {
+            return new TestBookingStore(gateId);
+        }
+    }
+
+    static class TestBookingStore extends BookingStore {
+        private final long gateId;
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final Map<Long, AtomicInteger> attempts = new ConcurrentHashMap<>();
+        private final Map<String, AtomicInteger> deliveries = new ConcurrentHashMap<>();
+        private final Map<Long, Integer> failures = new ConcurrentHashMap<>();
+
+        TestBookingStore(long gateId) {
+            this.gateId = gateId;
+        }
+
+        @Override
+        public boolean isProcessed(String eventId) {
+            deliveries.computeIfAbsent(eventId, ignored -> new AtomicInteger()).incrementAndGet();
+            return super.isProcessed(eventId);
+        }
+
+        @Override
+        public void save(BookingView booking) {
+            long id = booking.bookingId();
+            int attempt = attempts.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();
+            if (id == gateId) {
+                entered.countDown();
+                try {
+                    if (!release.await(30, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Test replay gate timed out");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Test replay gate interrupted", e);
+                }
+            }
+            if (attempt <= failures.getOrDefault(id, 0)) {
+                throw new IllegalStateException("privateExceptionMarker");
+            }
+            super.save(booking);
+        }
+
+        int attempts(long bookingId) {
+            return attempts.get(bookingId).get();
+        }
+
+        int deliveries(String eventId) {
+            return deliveries.get(eventId).get();
+        }
+    }
+}

@@ -1,0 +1,65 @@
+# MCP Server
+
+## Kafka event processing
+
+Listeners skip malformed messages and unsupported schema versions during validation.
+Unknown event types are ignored before binding their payloads to event classes.
+Each listener remembers successfully applied event IDs in memory. This deduplication
+assumes a single MCP Server instance and one consumer thread per listener.
+
+Retryable listener exceptions receive up to three retries with a one-second delay
+between attempts. Spring Kafka's non-retryable exceptions go directly to recovery.
+Recovery logs the topic, partition, offset and exception type, then allows
+consumption to continue. A skipped event can leave the local read model incomplete.
+For example, dropping a creation event can leave later transitions without the
+entity they need to update. Recovery does not forward records to a dead-letter topic.
+
+## Replay and readiness
+
+On each process start, the four consumers seek to the beginning of their assigned
+partitions and capture each partition's end offset as a fixed replay target.
+These targets represent the next offsets, so an empty partition is complete
+after its initial seek. Successful dispatch advances the in-memory checkpoint
+to the next offset, including for duplicates and ignored unknown event types.
+Partition-idle callbacks check the consumer position after dispatch to account
+for trailing offset gaps. Live events continue after reaching the targets.
+
+The local projection and checkpoints stay in memory during rebalances. Losing
+or revoking a partition makes the read model unavailable. A reassigned partition
+seeks to its last processed position and retains its target. A newly seen
+partition gets its own target. An unavailable checkpoint compromises readiness.
+The Kafka client uses `earliest` to resolve a position for new consumer groups
+before Spring Kafka invokes the explicit seek callback. An automatic offset reset
+while a partition remains assigned can skip history removed by the broker.
+
+`/actuator/health/readiness` requires Spring Boot readiness, ownership of all
+known partitions on the four topics, completion of all replay targets, and
+an uncompromised read model. An unreadable envelope, a rejected known event,
+a missing prerequisite entity, or an exhausted record recovery makes the
+projection unready for the remainder of the process. A restart attempts to
+rebuild from retained events and cannot restore history already removed by Kafka.
+
+`/actuator/health/liveness` tracks application liveness independently. The MCP
+endpoint and diagnostic ping remain available during replay. Tools that depend
+on the local read model can use `ReplayProgress.isReady()` to gate access.
+
+## Testing
+
+Run from this directory with Java 21. On Windows, run these commands in Git Bash.
+
+```bash
+./mvnw test
+./mvnw -Dtest=KafkaIntegrationTest test
+./mvnw package
+```
+
+The integration class shares one embedded KRaft broker. Each test creates its own
+topics and consumer groups through the `mcp.kafka.namespace` prefix and starts
+the MCP application on a random local HTTP port. The production default prefix
+is empty. The tests use no external broker, Core Service, PostgreSQL, or Docker.
+Faults and replay delays are injected by a test-only booking store.
+
+The broker tests cover event projection, validation, deduplication, retry and
+offset commits, context restart, group rebalance, the Actuator endpoints and
+the MCP ping. The graceful group rebalance uses a temporary test consumer.
+Abrupt session loss and broker outage are outside this integration suite.
