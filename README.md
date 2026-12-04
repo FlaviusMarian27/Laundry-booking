@@ -98,11 +98,7 @@ See [`docs/structure.md`](docs/structure.md) for the detailed layout of each ser
 
 ## Running the project
 
-To be completed once the stack and project skeleton are decided.
-
-```bash
-# docker compose up
-```
+See the [MCP and agent setup guide](docs/mcp-agent.md#instalare-și-rulare) for local development, a fresh Docker deployment, or adding the agent to an existing compatible stack. The [isolated demonstration](docs/mcp-agent-demo.md) uses synthetic bookings and faults to show replay, dry-run analysis, and administrative decisions.
 
 ## Team
 
