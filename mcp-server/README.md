@@ -288,3 +288,78 @@ known projection failures. It does not measure continuous broker connectivity
 or Core Service availability. Replay and deduplication use process memory.
 Broker retention can remove history needed to rebuild the projection. The
 single-instance design has no durable read model or cross-topic snapshot.
+
+### Build the MCP image locally
+
+From the repository root, with Docker Desktop in Linux container mode:
+
+```bash
+docker build -t laundry-mcp:phase7-local ./mcp-server
+```
+
+The image builds the JAR with the Maven Wrapper and Java 21. The runtime
+contains the Java 21 JRE and runs the application as UID and GID 10001.
+The image defaults to `0.0.0.0:8083` inside the container. Running the JAR
+directly still defaults to `127.0.0.1:8083`. If publishing a host port for
+local testing, bind it to loopback, for example `127.0.0.1:8083:8083`.
+
+The image health check uses `/actuator/health/liveness`. Request routing
+can use `/actuator/health/readiness` to wait for the Kafka projection.
+An isolated startup check can disable Kafka listeners with
+`--spring.kafka.listener.auto-startup=false`. In that mode readiness is
+unavailable and the diagnostic `ping` remains usable.
+
+Docker network isolation limits which services can reach MCP. It supplies
+no application authentication or authorization. Attach only trusted
+services to the MCP network.
+
+### Run with Docker Compose
+
+Start Core Service on the host using its existing PostgreSQL and Kafka
+configuration, and check `GET http://127.0.0.1:8081/machines`. Core is not
+built or started by Compose. The MCP container uses
+`MCP_CORE_SERVICE_URL` (default `http://host.docker.internal:8081`) to find
+Core. Keep the host bind on loopback where supported. The isolated Windows
+Docker Desktop test reached Core on loopback without a firewall change.
+After a future Core container is attached to the dedicated network, set
+`MCP_CORE_SERVICE_URL=http://core-service:8081`.
+
+From the repository root, validate with `docker compose config --quiet`.
+On a new environment, or after the existing broker migration is approved,
+run `docker compose up -d --build mcp-server`. The command starts the
+Kafka dependencies. Start PostgreSQL separately if needed by host Core.
+On an existing project, review `docker compose --dry-run up -d mcp-server`
+first. Adding Kafka to `mcp-backend` can recreate the broker and interrupt
+all Kafka clients. The inspected team broker logged to `/tmp/kafka-logs`,
+which is outside its mounted volumes. Preserve or explicitly account for
+that history before approving recreation.
+
+MCP joins only `mcp-backend`. Kafka also joins the default network for
+existing consumers. The MCP service uses `kafka:19092`, binds internally to
+`0.0.0.0:8083`, and inherits the image's liveness healthcheck. The
+`CORE_SERVICE_CONNECT_TIMEOUT` and `CORE_SERVICE_READ_TIMEOUT` Compose
+overrides default to `2s` and `3s`. Kafka readiness for serving projected data
+is exposed separately at `/actuator/health/readiness`.
+
+The base Compose file publishes no MCP host port. For MCP Inspector, put
+the following in a temporary Compose override and add it as a second
+`-f` argument after `docker-compose.yml` to the Compose startup command:
+
+```yaml
+services:
+  mcp-server:
+    ports:
+      - "127.0.0.1:8083:8083"
+```
+
+In Inspector, select Streamable HTTP and use `http://127.0.0.1:8083/mcp`.
+Stop only MCP with `docker compose stop mcp-server`. When finished with
+the temporary port, start MCP using the base Compose file only. Network
+isolation does not replace authentication.
+
+The isolated Compose run confirmed Kafka topic initialization on two
+successive runs, fail-fast exit on invalid replication, host Core access,
+both health endpoints, all six MCP tools, synthetic proposal persistence,
+duplicate prevention, replay after container restart, and a new fault after
+restart. A probe on the default network could not reach MCP by service name
+or container IP. The team project was left untouched.

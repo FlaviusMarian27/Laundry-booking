@@ -2,6 +2,7 @@ services:
   kafka:
     image: apache/kafka:3.9.0
     container_name: laundry-kafka
+    networks: [default, mcp-backend]
     ports:
       - "9092:9092"            # for apps running on your machine (localhost:9092)
     environment:
@@ -37,6 +38,7 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
+        set -e
         for topic in bookings.events devices.events feedback.events proposals.events; do
           /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
             --create --if-not-exists --topic "$$topic" --partitions 3 --replication-factor 1
@@ -86,6 +88,27 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092   # inside Docker, Kafka is reached by service name
     ports:
       - "8082:8082"            # http://localhost:8082/bookings
+
+  mcp-server:
+    build:
+      context: ./mcp-server
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+      MCP_SERVER_ADDRESS: "0.0.0.0"
+      MCP_SERVER_PORT: "8083"
+      CORE_SERVICE_URL: "${MCP_CORE_SERVICE_URL:-http://host.docker.internal:8081}"
+      CORE_SERVICE_CONNECT_TIMEOUT: "${CORE_SERVICE_CONNECT_TIMEOUT:-2s}"
+      CORE_SERVICE_READ_TIMEOUT: "${CORE_SERVICE_READ_TIMEOUT:-3s}"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    networks: [mcp-backend]
+    restart: unless-stopped
+
+networks:
+  mcp-backend: {}
 
 volumes:
   postgres-data:
