@@ -107,8 +107,37 @@ services:
     networks: [mcp-backend]
     restart: unless-stopped
 
+  agent:
+    profiles: [agent]
+    build:
+      context: ./agent
+    command: ["--schedule"]
+    environment:
+      MCP_URL: "http://mcp-server:8083/mcp"
+      LLM_PROVIDER: "openrouter"
+      LLM_BASE_URL: "https://openrouter.ai/api/v1"
+      LLM_MODEL: "${LLM_MODEL:-baidu/ernie-5.5-flash-preview:free}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      AGENT_BUILDINGS: "${AGENT_BUILDINGS:-A,B}"
+      AGENT_TIMEZONE: "${AGENT_TIMEZONE:-Europe/Bucharest}"
+      AGENT_RUN_TIME: "${AGENT_RUN_TIME:-08:00}"
+      AGENT_FAULT_THRESHOLD: "${AGENT_FAULT_THRESHOLD:-2}"
+      AGENT_NOSHOW_THRESHOLD: "${AGENT_NOSHOW_THRESHOLD:-2}"
+      AGENT_MAX_PROPOSALS: "${AGENT_MAX_PROPOSALS:-5}"
+      AGENT_MAX_LLM_CALLS: "${AGENT_MAX_LLM_CALLS:-3}"
+      AGENT_JOURNAL_PATH: "/var/lib/laundry-agent/writes.sqlite3"
+    volumes:
+      - agent-state:/var/lib/laundry-agent
+    networks: [mcp-backend]
+    depends_on:
+      mcp-server:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 120s
+
 networks:
   mcp-backend: {}
 
 volumes:
   postgres-data:
+  agent-state:

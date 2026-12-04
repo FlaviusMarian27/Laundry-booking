@@ -1,12 +1,37 @@
-﻿import sqlite3
-from contextlib import closing
-from datetime import UTC, datetime
+import errno
+import os
+import sqlite3
+from contextlib import closing, contextmanager
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Protocol
 
 from .mcp_client import ProposalConfirmation, ProposalWriteError
 from .policy import Proposal
 from .workflow import RunReport
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+@contextmanager
+def analysis_lock(path: Path):
+    """Keep the sidecar inode stable and let the OS release locks on process exit."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            yield False
+        else:
+            yield True
 
 
 class Writer(Protocol):
@@ -35,6 +60,16 @@ class WriteJournal:
                 CREATE UNIQUE INDEX IF NOT EXISTS unresolved_target ON operations(kind, target_id)
                 WHERE state IN ('started', 'uncertain')
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS daily_runs (
+                    local_date TEXT PRIMARY KEY,
+                    mode TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('started', 'complete', 'failed', 'interrupted')),
+                    scheduled_at TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT
+                )
+            """)
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self._path, timeout=5)
@@ -58,6 +93,22 @@ class WriteJournal:
             """, (state, datetime.now(UTC).isoformat(), proposal_id, operation))
             if cursor.rowcount != 1:
                 raise sqlite3.DatabaseError("Write journal state changed")
+
+    def claim_day(self, day: date, due: datetime, now: datetime, mode: str) -> bool:
+        with closing(self._connect()) as db, db:
+            return db.execute("""
+                INSERT INTO daily_runs(local_date, mode, state, scheduled_at, started_at)
+                VALUES (?, ?, 'started', ?, ?)
+                ON CONFLICT(local_date) DO NOTHING
+            """, (day.isoformat(), mode, due.isoformat(), now.isoformat())).rowcount == 1
+
+    def finish_day(self, day: date, state: str, now: datetime) -> None:
+        with closing(self._connect()) as db, db:
+            if db.execute("""
+                UPDATE daily_runs SET state = ?, finished_at = ?
+                WHERE local_date = ? AND state = 'started'
+            """, (state, now.isoformat(), day.isoformat())).rowcount != 1:
+                raise sqlite3.DatabaseError("Daily run journal state changed")
 
 
 async def execute_proposals(report: RunReport, writer: Writer, path: Path) -> None:

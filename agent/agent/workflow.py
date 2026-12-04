@@ -104,8 +104,15 @@ async def analyze(
             break
         batch = candidates[start:start + BATCH_SIZE]
         report.provider_calls += 1
+        inference = asyncio.create_task(
+            asyncio.to_thread(provider.decide, tuple(item.summary for item in batch), remaining)
+        )
         try:
-            raw = await asyncio.to_thread(provider.decide, tuple(item.summary for item in batch), remaining)
+            raw = await asyncio.shield(inference)
+        except asyncio.CancelledError:
+            # The worker may still be reading HTTP. Keep the client and analysis lock alive.
+            await asyncio.gather(inference, return_exceptions=True)
+            raise
         except ProviderError as error:
             report.rejections.append(str(error))
             return report
