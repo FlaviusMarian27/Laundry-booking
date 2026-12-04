@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from typing import Protocol
@@ -8,6 +9,7 @@ from pydantic import ValidationError
 from .config import Settings
 from .mcp_client import McpReadError
 from .models import Decision, Decisions, Fault, NoShow
+from .openrouter import ProviderError
 from .policy import Proposal, find_candidates, validate_decisions
 from .providers import DecisionProvider
 
@@ -48,10 +50,11 @@ class RunReport:
     no_shows: int = 0
     eligible_candidates: int = 0
     provider_calls: int = 0
-    simulated_decisions: list[Decision] = field(default_factory=list)
+    provider_decisions: list[Decision] = field(default_factory=list)
     omitted_candidates: int = 0
     proposed_actions: list[Proposal] = field(default_factory=list)
     rejections: list[str] = field(default_factory=list)
+    write_results: list[dict[str, str | int]] = field(default_factory=list)
 
 
 async def analyze(
@@ -102,7 +105,10 @@ async def analyze(
         batch = candidates[start:start + BATCH_SIZE]
         report.provider_calls += 1
         try:
-            raw = provider.decide(tuple(item.summary for item in batch), remaining)
+            raw = await asyncio.to_thread(provider.decide, tuple(item.summary for item in batch), remaining)
+        except ProviderError as error:
+            report.rejections.append(str(error))
+            return report
         except Exception:
             report.rejections.append("provider_failed")
             return report
@@ -118,7 +124,7 @@ async def analyze(
         decisions.extend(selections)
         proposals.extend(approved)
 
-    report.simulated_decisions = decisions
+    report.provider_decisions = decisions
     report.proposed_actions = proposals
     report.omitted_candidates = len(candidates) - len(decisions)
     report.analysis_status = "complete"
