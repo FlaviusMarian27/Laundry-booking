@@ -1,0 +1,29 @@
+# Include only the files needed to build the MCP application.
+**
+!Dockerfile
+!.dockerignore
+!pom.xml
+!mvnw
+!.mvn/
+!.mvn/wrapper/
+!.mvn/wrapper/maven-wrapper.properties
+!src/
+!src/main/
+!src/main/**
+
+# Keep local files out even if they are placed under src/main.
+**/target
+**/.git
+**/.idea
+**/.vscode
+**/*.iml
+**/*.log
+**/*.tmp
+**/*.bak
+**/.env*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.jks
+**/secrets

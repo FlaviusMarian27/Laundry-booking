@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!requirements.lock
+!pyproject.toml
+!agent/
+!agent/*.py
