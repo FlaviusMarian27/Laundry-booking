@@ -7,6 +7,10 @@
 .profile-dropdown button:hover { background: var(--background); }
 .large-avatar { width: 88px; height: 88px; font-size: 40px; border-color: var(--border); }
 .profile-page { max-width: 1000px; }
+.profile-full-name { font-size: 1.2rem; font-weight: 600; }
+.profile-editor { border: 0; margin: 0; padding: 0; min-width: 0; }
+.profile-fields input[readonly] { background: var(--background); }
+.account-controls .profile-avatar { color: var(--primary); }
 .profile-form, .profile-logout, .reservation-card, .reservation-empty { background: white; border: 1px solid var(--border); border-radius: 20px; padding: 30px; margin-top: 28px; }
 .photo-editor { display: flex; align-items: center; flex-wrap: wrap; gap: 20px; padding-bottom: 28px; border-bottom: 1px solid var(--border); }
 .photo-editor label { display: grid; gap: 10px; font-size: 13px; }

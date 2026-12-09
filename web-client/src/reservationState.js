@@ -1,19 +1,38 @@
-export const studentId = 'demo-student'
-export const cancellationReasons = ['Nu mai ajung la timp', 'S-a stricat mașina', 'Motive personale']
-export const endTime = (booking) => new Date(`${booking.date}T${String(booking.hour).padStart(2, '0')}:00`).getTime() + 3600000
-export const isActive = (booking, now = Date.now()) => booking.status !== 'cancelled' && endTime(booking) > now
-export const isMine = (booking) => !booking.ownerId || booking.ownerId === studentId
+﻿export const HOUR = 3600000
+const pad = (value) => String(value).padStart(2, '0')
+export const dateKey = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+export const localInput = (date) => `${dateKey(date)}T${pad(date.getHours())}:${pad(date.getMinutes())}`
 
-export function changeReservation(bookings, id, change, now = Date.now()) {
-  const booking = bookings.find((item) => item.id === id)
-  if (!booking || !isMine(booking) || !isActive(booking, now)) throw new Error('Rezervarea nu mai este activă. Reîncarcă lista și încearcă din nou.')
-  if (change.kind === 'cancel') {
-    if (change.reason && !cancellationReasons.includes(change.reason)) throw new Error('Selectează un motiv valid.')
-    return bookings.map((item) => item.id === id ? { ...item, status: 'cancelled', reason: change.reason, cancelledAt: new Date(now).toISOString() } : item)
-  }
-  const start = new Date(`${change.date}T${String(change.hour).padStart(2, '0')}:00`).getTime()
-  if (!Number.isInteger(change.hour) || change.hour < 0 || change.hour > 23 || !Number.isFinite(start) || start <= now) throw new Error('Alege un interval viitor valid.')
-  if (booking.date === change.date && booking.hour === change.hour) throw new Error('Alege un interval diferit de rezervarea actuală.')
-  if (bookings.some((item) => item.id !== id && item.machineId === booking.machineId && isActive(item, now) && item.date === change.date && item.hour === change.hour)) throw new Error('Intervalul a fost rezervat între timp. Alege altă oră.')
-  return bookings.map((item) => item.id === id ? { ...item, date: change.date, hour: change.hour, moves: [...(item.moves || []), { date: item.date, hour: item.hour, movedAt: new Date(now).toISOString() }] } : item)
+export function parseLocal(value) {
+  const date = new Date(value)
+  return value && Number.isFinite(date.getTime()) && localInput(date) === value ? date.getTime() : NaN
+}
+
+export function hourlySlots(day) {
+  const start = new Date(`${day}T00:00`)
+  const next = new Date(start)
+  next.setDate(start.getDate() + 1)
+  const slots = []
+  for (let time = start.getTime(); time < next.getTime(); time += HOUR) slots.push(time)
+  return slots
+}
+
+export function overlaps(schedule, start, end) {
+  return schedule.some((booking) => start < Date.parse(booking.endTime) && end > Date.parse(booking.startTime))
+}
+
+export function validateInterval(start, end, schedule, now = Date.now()) {
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return 'Alege o dată și o oră valide.'
+  if (start <= now) return 'Ora de început trebuie să fie în viitor.'
+  if (end <= start) return 'Ora de sfârșit trebuie să fie după ora de început.'
+  if (overlaps(schedule, start, end)) return 'Intervalul se suprapune cu o rezervare existentă.'
+  return ''
+}
+
+export function isActive(booking, now = Date.now()) {
+  return ['CREATED', 'STARTED'].includes(booking.status) && Date.parse(booking.endTime) > now
+}
+
+export function canStart(booking, now = Date.now()) {
+  return booking.status === 'CREATED' && Date.parse(booking.startTime) <= now && now < Date.parse(booking.endTime)
 }

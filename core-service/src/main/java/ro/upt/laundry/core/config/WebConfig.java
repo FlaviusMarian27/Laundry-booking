@@ -10,7 +10,7 @@ public class WebConfig implements WebMvcConfigurer {
 
     private final String[] allowedOrigins;
 
-    public WebConfig(@Value("${laundry.cors.allowed-origins:http://localhost:5173,http://localhost:3000}")
+    public WebConfig(@Value("${laundry.cors.allowed-origins:http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000}")
                      String[] allowedOrigins) {
         this.allowedOrigins = allowedOrigins;
     }
@@ -19,6 +19,7 @@ public class WebConfig implements WebMvcConfigurer {
     public void addCorsMappings(CorsRegistry registry) {
         registry.addMapping("/**")
                 .allowedOrigins(allowedOrigins)
+                .allowCredentials(true)
                 .allowedMethods("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS");
     }
 }

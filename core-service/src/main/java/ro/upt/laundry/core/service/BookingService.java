@@ -72,8 +72,8 @@ public class BookingService {
     }
 
     @Transactional(readOnly = true)
-    public BookingResponse get(Long id) {
-        return BookingResponse.from(find(id));
+    public BookingResponse get(Long id, Long ownerId) {
+        return BookingResponse.from(find(id, ownerId));
     }
 
     @Transactional(readOnly = true)
@@ -82,8 +82,8 @@ public class BookingService {
     }
 
     @Transactional
-    public BookingResponse cancel(Long id) {
-        Booking b = find(id);
+    public BookingResponse cancel(Long id, Long ownerId) {
+        Booking b = find(id, ownerId);
         if (b.getStatus() != BookingStatus.CREATED) {
             throw new ApiException(HttpStatus.CONFLICT, "Only a CREATED booking can be cancelled");
         }
@@ -93,8 +93,8 @@ public class BookingService {
     }
 
     @Transactional
-    public BookingResponse start(Long id) {
-        Booking b = find(id);
+    public BookingResponse start(Long id, Long ownerId) {
+        Booking b = find(id, ownerId);
         Instant now = clock.instant();
         if (b.getStatus() != BookingStatus.CREATED) {
             throw new ApiException(HttpStatus.CONFLICT, "Only a CREATED booking can be started");
@@ -113,8 +113,9 @@ public class BookingService {
                 new EventPayloads.BookingCancelled(b.getId(), b.getUserId(), b.getMachineId(), reason));
     }
 
-    private Booking find(Long id) {
+    private Booking find(Long id, Long ownerId) {
         return bookings.findById(id)
+                .filter(booking -> ownerId == null || ownerId.equals(booking.getUserId()))
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Booking not found: " + id));
     }
 

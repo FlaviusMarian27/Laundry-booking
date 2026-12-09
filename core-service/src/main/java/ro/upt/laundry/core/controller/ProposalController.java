@@ -2,9 +2,10 @@ package ro.upt.laundry.core.controller;
 
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 import ro.upt.laundry.core.dto.CreateProposalRequest;
-import ro.upt.laundry.core.dto.DecideProposalRequest;
+import ro.upt.laundry.core.auth.AccountPrincipal;
 import ro.upt.laundry.core.dto.ProposalResponse;
 import ro.upt.laundry.core.model.ProposalStatus;
 import ro.upt.laundry.core.service.ProposalService;
@@ -38,12 +39,12 @@ public class ProposalController {
     }
 
     @PostMapping("/{id}/approve")
-    public ProposalResponse approve(@PathVariable Long id, @Valid @RequestBody DecideProposalRequest request) {
-        return proposalService.approve(id, request.decidedBy());
+    public ProposalResponse approve(@PathVariable Long id, @AuthenticationPrincipal AccountPrincipal account) {
+        return proposalService.approve(id, account.id());
     }
 
     @PostMapping("/{id}/reject")
-    public ProposalResponse reject(@PathVariable Long id, @Valid @RequestBody DecideProposalRequest request) {
-        return proposalService.reject(id, request.decidedBy());
+    public ProposalResponse reject(@PathVariable Long id, @AuthenticationPrincipal AccountPrincipal account) {
+        return proposalService.reject(id, account.id());
     }
 }

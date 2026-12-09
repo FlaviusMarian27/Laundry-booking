@@ -1,7 +1,11 @@
-export function readProfile() {
-  try {
-    const saved = JSON.parse(localStorage.getItem('laundry-profile-v1') || '{}')
-    return Object.fromEntries(['lastName', 'firstName', 'faculty', 'specialization', 'academicYear', 'dorm', 'photo'].map((key) => [key, typeof saved?.[key] === 'string' ? saved[key] : '']))
-  } catch { return {} }
-}
+﻿const supplementalFields = ['faculty', 'specialization', 'academicYear', 'dorm', 'photo']
 
+export function readLegacyProfile(userId, profile) {
+  if (supplementalFields.some((key) => profile[key] != null)) return {}
+  try {
+    const saved = JSON.parse(localStorage.getItem(`laundry-profile-v1-${userId}`) || '{}')
+    return Object.fromEntries(supplementalFields.filter((key) => typeof saved?.[key] === 'string').map((key) => [key, saved[key]]))
+  } catch {
+    return {}
+  }
+}

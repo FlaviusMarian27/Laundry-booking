@@ -15,7 +15,7 @@ button {
   font-family: inherit;
 }
 
-/* SELECTAREA ROLULUI */
+/* Autentificare */
 
 .role-page {
   min-height: 100vh;
@@ -43,75 +43,8 @@ button {
   margin: 0 0 8px;
 }
 
-.role-container h2 {
-  color: var(--primary);
-  margin-top: 45px;
-}
-
 .role-container p {
   color: var(--muted);
-}
-
-.role-cards {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 24px;
-  margin-top: 30px;
-}
-
-.role-card {
-  background: white;
-  border: 2px solid var(--border);
-  border-radius: 22px;
-  padding: 35px 25px;
-  cursor: pointer;
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 14px;
-  color: var(--text);
-  transition: 0.2s;
-}
-
-.role-card:hover {
-  border-color: var(--primary);
-  transform: translateY(-5px);
-  box-shadow: 0 12px 30px rgba(7, 89, 77, 0.12);
-}
-
-.role-icon {
-  background: var(--cream);
-  border-radius: 18px;
-  padding: 18px;
-  font-size: 40px;
-}
-
-.role-card h3 {
-  font-size: 23px;
-  color: var(--primary);
-  margin: 0;
-}
-
-.role-card span:not(.role-icon) {
-  color: var(--muted);
-  line-height: 1.6;
-}
-
-.role-card strong {
-  color: var(--primary);
-  margin-top: 12px;
-}
-
-.demo-note {
-  font-size: 13px;
-  margin-top: 30px;
-}
-
-/* STUDENT DASHBOARD */
-
-.login-container {
-  max-width: 460px;
 }
 
 .login-form {
@@ -158,12 +91,6 @@ button {
 
 .login-form .login-error {
   color: #b54c35;
-}
-
-.login-form .demo-note {
-  text-align: center;
-  line-height: 1.6;
-  margin-bottom: 0;
 }
 
 .app {
@@ -591,10 +518,6 @@ td {
 }
 
 @media (max-width: 700px) {
-  .role-cards {
-    grid-template-columns: 1fr;
-  }
-
   .role-container h1 {
     font-size: 32px;
   }
@@ -652,4 +575,79 @@ td {
   .dashboard {
     padding: 30px 5%;
   }
+}
+/* Shared controls and layout */
+:root { --muted: #526c61; }
+:focus-visible { outline: 3px solid var(--primary); outline-offset: 3px; }
+.navbar :focus-visible, .sidebar :focus-visible { outline-color: var(--cream); }
+button:disabled { opacity: .58; cursor: not-allowed; }
+button, input, select, textarea { font: inherit; }
+a { color: var(--primary); }
+.brand-link { color: var(--cream); font-size: clamp(17px, 3vw, 23px); font-weight: 700; text-decoration: none; }
+.account-controls { display: flex; align-items: center; gap: .75rem; }
+.account-controls .sidebar-logout { margin: 0; white-space: nowrap; }
+.student-nav { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 5%; border-bottom: 1px solid var(--border); background: white; }
+.student-nav .nav-item { width: auto; color: var(--primary); }
+.student-nav .nav-item.active { background: var(--primary); color: white; }
+.nav-item { text-decoration: none; }
+.dashboard-messages { padding-top: 0; padding-bottom: 0; }
+.dashboard-messages .booking-notice { margin: 16px 0 0; }
+.dashboard-messages p { margin: 0 0 8px; }
+.admin-main { min-width: 0; }
+.admin-header h1 { font-size: clamp(24px, 4vw, 32px); }
+.section-heading, .filter-row, .inline-form { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 20px; }
+.section-heading { justify-content: space-between; margin-bottom: 16px; }
+.section-heading h1, .section-heading h2 { margin: 0; }
+.filter-row, .inline-form { align-items: end; margin-bottom: 16px; }
+.filter-row .inline-form { margin-bottom: 0; }
+.select-field { display: grid; gap: 8px; }
+:is(.admin-content, .student-app) label:not(.photo-editor label) { display: grid; gap: 8px; font-size: .92rem; font-weight: 600; }
+:is(.admin-content, .student-app) :is(select, input:not([type=file]), textarea) {
+  min-width: 0; max-width: 100%; padding: 10px 12px; border: 1px solid #aebfb5; border-radius: 8px;
+  color: var(--text); background: white;
+}
+textarea { width: 100%; resize: vertical; }
+.secondary-btn, .reject-btn, .approve-btn {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 42px;
+  padding: 8px 14px; border-radius: 9px; cursor: pointer; text-decoration: none;
+}
+.secondary-btn { border: 1px solid #aebfb5; color: var(--primary); background: white; font-weight: 600; }
+.secondary-btn:hover:not(:disabled) { background: var(--background); }
+.inline-error { border: 1px solid #dec0b9; border-radius: 10px; padding: 10px 14px; background: #fff3ef; color: #842e20; overflow-wrap: anywhere; }
+.entry-form { margin-top: 24px; max-width: 760px; }
+.entry-form fieldset, .booking-options { min-width: 0; border: 0; margin: 0; padding: 0; }
+.entry-form fieldset { display: grid; gap: 14px; }
+.entry-form .primary-btn { width: fit-content; }
+.proposal-card, .record-list li { overflow-wrap: anywhere; }
+.proposal-card > p, .record-list li > p { white-space: pre-wrap; }
+.proposal-actions { flex-wrap: wrap; }
+.record-list { list-style: none; padding: 0; }
+.record-list li { padding: 12px 0; border-bottom: 1px solid var(--border); }
+.record-list li p { margin: 4px 0 6px; }
+.system-grid { display: grid; gap: 16px; }
+.system-grid .content-card { margin: 0; }
+.stat-card > h2 { margin: 0 0 12px; font-size: 15px; }
+.stat-card > p { font-size: 22px; color: var(--primary); }
+.table-wrapper { overflow-x: auto; }
+dialog { width: min(480px, calc(100% - 32px)); padding: 24px; border: 1px solid var(--border); border-radius: 16px; color: var(--text); }
+dialog::backdrop { background: #173d3577; }
+dialog h2 { margin-top: 0; }
+.time-grid strong { font-size: 14px; }
+.agent-controls { display: flex; flex-wrap: wrap; gap: 10px; }
+.access-message { max-width: 460px; margin-inline: auto; }
+.access-message p { line-height: 1.6; }
+.access-message > a { align-self: flex-start; }
+.access-message fieldset { display: grid; gap: 8px; min-width: 0; border: 0; padding: 0; margin: 0; }
+.access-message .primary-btn { margin-top: 8px; }
+.password-controls { display: flex; gap: 8px; }
+.password-controls input { flex: 1; min-width: 0; }
+.session-feedback { padding: 12px 5%; color: var(--text); background: var(--cream); margin: 0; }
+.agent-panel #agent-results { margin-top: 24px; }
+@media (max-width: 550px) {
+  .account-controls { gap: .35rem; }
+  .account-controls > span, .account-controls > img { display: none; }
+  .student-nav { gap: 3px; }
+  .student-nav .nav-item { padding: 9px; font-size: .85rem; }
+  .content-card { padding: 16px; }
+  .proposal-actions { gap: 8px; }
 }

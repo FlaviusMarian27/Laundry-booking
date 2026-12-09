@@ -2,8 +2,10 @@ package ro.upt.laundry.core.controller;
 
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 import ro.upt.laundry.core.dto.CreateFeedbackRequest;
+import ro.upt.laundry.core.auth.AccountPrincipal;
 import ro.upt.laundry.core.dto.FeedbackResponse;
 import ro.upt.laundry.core.service.FeedbackService;
 
@@ -21,8 +23,10 @@ public class FeedbackController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public FeedbackResponse submit(@Valid @RequestBody CreateFeedbackRequest request) {
-        return feedbackService.submit(request);
+    public FeedbackResponse submit(@Valid @RequestBody CreateFeedbackRequest request,
+                                   @AuthenticationPrincipal AccountPrincipal account) {
+        account.requireSelf(request.userId());
+        return feedbackService.submit(new CreateFeedbackRequest(account.id(), request.message()));
     }
 
     @GetMapping
