@@ -1,5 +1,7 @@
 # core-service
 
+For current account, session and authorization behavior and local restart commands, see [Laundry Booking accounts](AUTHENTICATION.md).
+
 REST API and PostgreSQL persistence layer of **Laundry Booking**. It is the **only service that writes to the database** (single source of truth); the other services build their own copies from Kafka events (see `docs/events.md`).
 
 - Java 21, Spring Boot 4.1.2, Spring Data JPA, Flyway, PostgreSQL 16
@@ -17,7 +19,7 @@ REST API and PostgreSQL persistence layer of **Laundry Booking**. It is the **on
 | Feedback | Students submit feedback; the admin lists it |
 | Proposals | Created by the AI agent (through the MCP server), approved/rejected by an admin |
 
-Out of scope (per the project proposal): payments, real machine integration, real authentication.
+Out of scope for the project are payments and real machine integration.
 
 ## Run it (Windows / PowerShell)
 
@@ -165,12 +167,12 @@ Keys: `bookingId`, `machineId`, `feedbackId`, `proposalId` as in `docs/events.md
 
 ## Open decisions (for the team)
 
-1. **Authentication:** none yet. `userId`, `reportedBy`, `decidedBy` come from the request body, and `POST /proposals` is open to anyone, not only the MCP server. Decide on a simple scheme (token per user, a shared key for the MCP server).
+1. **Service identity:** Core now authenticates users. The local MCP proposal submission still needs a service credential for use outside the demonstration profile. See [account and service boundaries](AUTHENTICATION.md#existing-service-boundaries).
 2. **Effect of an approved `PENALTY`:** currently only the status changes. There is no penalty table or event. Decide what a penalty means (blocked bookings for N days? a counter?).
 3. **`severity` for `PENALTY`:** `propose_penalty(user_id, reason)` has no severity, but `proposal.created` requires it. Default `MEDIUM` is provisional.
 4. **`events.md`:** add `reason: "maintenance"` for `booking.cancelled`, and confirm that no event is needed for penalties.
 5. **OpenAPI:** keep `docs/openapi.yaml` generated from the code (current snapshot) or write the contract first?
-6. **Missing endpoints for the frontend:** list all bookings for the admin, list users / simple login, create and edit machines (the proposal says the admin manages machines).
+6. **Missing management endpoints:** global booking history, a user directory, and machine creation and editing.
 7. **CORS and Docker:** how `web-client` reaches core-service in `docker-compose` (origin, proxy), and a `Dockerfile` for core-service (`-DskipTests`).
 8. **Scheduler in several instances:** the no-show job is safe with optimistic locking but would run twice; use a lock (e.g. ShedLock) if core-service is ever scaled.
 9. **Seed data:** only 2 users and 4 machines exist; decide whether a shared `V6__seed.sql` with more test data is wanted.

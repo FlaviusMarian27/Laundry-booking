@@ -1,224 +1,193 @@
-import { useEffect, useState } from 'react'
-import './StudentDashboard.css'
+﻿import { useCallback, useEffect, useRef, useState } from 'react'
+import { core, studentProfile } from './api'
+import BookingPage from './BookingPage'
+import { formatDate, labels, machineName, range, routePoll } from './display'
+import { useMutation, usePage, useResource } from './hooks'
+import { canStart, isActive } from './reservationState'
+import { studentPages as pages } from './routes'
+import StudentProfile, { ProfileAvatar } from './StudentProfile'
+import { Confirm, Feedback, MachinePicker, Navigation, Resource, Status } from './ui'
 
-import { equipment } from './equipment'
-import { storageKey, readBookings } from './bookingStorage'
-import { cancellationReasons, changeReservation, isActive, isMine, studentId } from './reservationState'
-import StudentProfile from './StudentProfile'
-import { readProfile } from './profileStorage'
-
-
-const dateKey = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-const hourLabel = (hour) => `${String(hour).padStart(2, '0')}:00`
-const dateLabel = (value) => new Date(`${value}T12:00:00`).toLocaleDateString('ro-RO', { day: 'numeric', month: 'long', year: 'numeric' })
-const endsAt = (booking) => new Date(`${booking.date}T${hourLabel(booking.hour)}`).getTime() + 3600000
-
-export default function StudentDashboard({ onLogout }) {
-  const [allBookings, setBookings] = useState(readBookings)
-  const bookings = allBookings.filter((booking) => isActive(booking))
-  const [page, setPage] = useState('equipment')
-  const [profile, setProfile] = useState(readProfile)
-  const [moving, setMoving] = useState(null)
-  const [selectedMachine, setSelectedMachine] = useState(null)
+export default function StudentDashboard({ account, onLogout }) {
+  const userId = account.id
+  const page = usePage(pages)
+  const [selection, setSelection] = useState(null)
+  const profile = useResource(studentProfile.get, userId)
   const [notice, setNotice] = useState('')
-
-  function navigate(next) {
-    setPage(next)
-    setSelectedMachine(null)
-    setMoving(null)
-    setNotice('')
-  }
-
-  function saveProfile(next) {
-    localStorage.setItem('laundry-profile-v1', JSON.stringify(next))
-    setProfile(next)
-  }
-
-  async function updateReservation(id, change) {
-    const save = () => {
-      const next = changeReservation(readBookings(), id, change)
-      localStorage.setItem(storageKey, JSON.stringify(next))
-      setBookings(next)
+  const [updates, setUpdates] = useState([])
+  const [now, setNow] = useState(Date.now)
+  const previous = useRef(null)
+  const machines = useResource(core.machines, '', routePoll)
+  const loadBookings = useCallback(async (signal) => {
+    const data = await core.bookings(userId, signal)
+    if (!signal.aborted) {
+      if (previous.current) {
+        const changes = data.filter((booking) => previous.current.has(booking.id) && previous.current.get(booking.id) !== booking.status)
+        if (changes.length) setUpdates(changes)
+      }
+      previous.current = new Map(data.map(({ id, status }) => [id, status]))
     }
-    if (navigator.locks) await navigator.locks.request(storageKey, save)
-    else save()
-  }
-
-  async function cancel(id, reason) {
-    await updateReservation(id, { kind: 'cancel', reason })
-    setNotice('Rezervarea a fost anulată. Echipamentul este disponibil din nou.')
-  }
-
-  function startMove(booking) {
-    setMoving(booking)
-    setSelectedMachine(equipment.find((machine) => machine.id === booking.machineId))
-    setPage('equipment')
-    setNotice('')
-  }
-
-  async function moveReservation(machine, date, hour) {
-    await updateReservation(moving.id, { kind: 'move', date, hour })
-    navigate('bookings')
-    setNotice(`${machine.name}: rezervarea a fost mutată pentru ${dateLabel(date)}, ${hourLabel(hour)} – ${hourLabel(hour + 1)}.`)
-  }
+    return data
+  }, [userId])
+  const bookings = useResource(loadBookings, userId, routePoll)
 
   useEffect(() => {
-    const refresh = () => setBookings(readBookings())
-    window.addEventListener('storage', refresh)
-    const timer = window.setInterval(refresh, 30000)
-    return () => { window.removeEventListener('storage', refresh); window.clearInterval(timer) }
-  }, [])
-
-  async function reserve(machine, date, hour) {
-    const save = () => {
-      const current = readBookings()
-      if (current.some((booking) => booking.machineId === machine.id && isActive(booking))) {
-        setBookings(current)
-        throw new Error('Acest echipament tocmai a fost rezervat. Alege alt echipament.')
-      }
-      if (new Date(`${date}T${hourLabel(hour)}`).getTime() <= Date.now()) {
-        throw new Error('Intervalul ales a trecut. Selectează o oră viitoare.')
-      }
-      const next = [...current, { id: crypto.randomUUID(), machineId: machine.id, date, hour, ownerId: studentId }]
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(next))
-      } catch {
-        throw new Error('Rezervarea nu a putut fi salvată. Verifică permisiunile browserului și încearcă din nou.')
-      }
-      setBookings(next)
-      setSelectedMachine(null)
-      setNotice(`${machine.name}: rezervare confirmată pentru ${dateLabel(date)}, ${hourLabel(hour)} – ${hourLabel(hour + 1)}.`)
-    }
-    if (navigator.locks) await navigator.locks.request(storageKey, save)
-    else save()
-  }
-
-  return (
-    <div className="app student-app">
-      <header className="navbar">
-        <h2>🧺 Laundry Booking</h2>
-        <ProfileMenu profile={profile} onNavigate={navigate} />
-      </header>
-      {notice && page !== 'equipment' && <div className="dashboard"><div className="booking-notice" role="status">{notice}</div></div>}
-      {page === 'profile' ? <StudentProfile profile={profile} onSave={saveProfile} onLogout={onLogout} onBack={() => navigate('equipment')} /> : page === 'bookings' || page === 'history' ? <ReservationList bookings={allBookings} history={page === 'history'} onBack={() => navigate('equipment')} onCancel={cancel} onMove={startMove} /> : selectedMachine ? (
-        <BookingPage key={`${selectedMachine.id}-${moving?.id || 'new'}`} machine={selectedMachine} bookings={bookings} moving={moving} onBack={() => { setSelectedMachine(null); if (moving) navigate('bookings') }} onReserve={moving ? moveReservation : reserve} />
-      ) : (
-        <main className="dashboard student-dashboard">
-          <div className="student-intro"><span className="eyebrow">SPĂLĂTORIA CĂMINULUI</span><h1>Haine curate. Mai mult timp pentru tine.</h1><p>Alege echipamentul, ziua și ora. De restul ne ocupăm noi.</p></div>
-          {notice && <div className="booking-notice" role="status">✓ {notice}</div>}
-          {['Spălare', 'Uscare'].map((type) => (
-            <section className="equipment-section" key={type}>
-              <div className="equipment-heading"><div><span className="eyebrow">{type === 'Spălare' ? '01 / SPĂLARE' : '02 / USCARE'}</span><h2>{type === 'Spălare' ? 'Mașini de spălat' : 'Uscătoare'}</h2></div><span className="availability-count">{equipment.filter((machine) => machine.type === type && !bookings.some((booking) => booking.machineId === machine.id)).length} / {equipment.filter((machine) => machine.type === type).length} disponibile</span></div>
-              <div className="machines-grid student-machines">
-                {equipment.filter((machine) => machine.type === type).map((machine) => {
-                  const booking = bookings.find((item) => item.machineId === machine.id)
-                  return (
-                    <article className={`machine-card equipment-card ${booking ? 'is-booked' : ''}`} key={machine.id}>
-                      <div className={`appliance-art ${type === 'Uscare' ? 'dryer-art' : ''}`} aria-hidden="true"><div className="appliance-controls"><i /><i /><b /></div><div className="appliance-drum">{type === 'Uscare' ? '≋' : '≈'}</div></div>
-                      <h3>{machine.name}</h3><p className="muted">{type} · ciclu de 60 minute</p>
-                      <span className={`status-badge ${booking ? 'warning' : 'success'}`}>● {booking ? 'Ocupată' : 'Disponibilă'}</span>
-                      {booking && <p className="reserved-interval">{dateLabel(booking.date)}<br />{hourLabel(booking.hour)} – {hourLabel(booking.hour + 1)}</p>}
-                      <button className="primary-btn" disabled={Boolean(booking)} onClick={() => { setNotice(''); setSelectedMachine(machine) }}>{booking ? 'Deja rezervată' : 'Rezervă →'}</button>
-                    </article>
-                  )
-                })}
-              </div>
-            </section>
-          ))}
-        </main>
-      )}
-    </div>
-  )
-}
-
-function ProfileMenu({ profile, onNavigate }) {
-  const [open, setOpen] = useState(false)
-  useEffect(() => {
-    if (!open) return
-    const close = (event) => { if (!event.target.closest('.student-profile-menu')) setOpen(false) }
-    const escape = (event) => { if (event.key === 'Escape') setOpen(false) }
-    document.addEventListener('click', close)
-    document.addEventListener('keydown', escape)
-    return () => { document.removeEventListener('click', close); document.removeEventListener('keydown', escape) }
-  }, [open])
-  return <div className="student-profile-menu"><button className="profile-trigger" aria-expanded={open} aria-controls="profile-links" onClick={() => setOpen(!open)}><span>Bună, {profile.firstName || profile.lastName || 'Student'}!</span>{profile.photo ? <img className="profile-avatar" src={profile.photo} alt="Profil" /> : <span className="profile-avatar" aria-hidden="true">🎓</span>}</button>{open && <nav id="profile-links" className="profile-dropdown" aria-label="Cont student">{[['profile', 'Profil'], ['bookings', 'Rezervările tale'], ['history', 'Istoric']].map(([page, label]) => <button key={page} onClick={() => { onNavigate(page); setOpen(false) }}>{label} <span aria-hidden="true">→</span></button>)}</nav>}</div>
-}
-
-function ReservationList({ bookings, history, onBack, onCancel, onMove }) {
-  const [cancelling, setCancelling] = useState(null)
-  const [reason, setReason] = useState('')
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  const mine = bookings.filter((booking) => isMine(booking) && (history ? !isActive(booking) : isActive(booking)))
-    .sort((a, b) => history ? endsAt(b) - endsAt(a) : endsAt(a) - endsAt(b))
-  async function confirmCancellation(event) {
-    event.preventDefault()
-    setBusy(true)
-    setError('')
-    try { await onCancel(cancelling, reason); setCancelling(null) }
-    catch (failure) { setError(failure.message) }
-    finally { setBusy(false) }
-  }
-  return <main className="dashboard reservations-page"><button className="back-button" onClick={onBack}>← Înapoi la echipamente</button><span className="eyebrow">TIMPUL TĂU, ORGANIZAT</span><h1>{history ? 'Istoricul rezervărilor' : 'Rezervările tale'}</h1><p className="muted">{history ? 'Rezervările încheiate și anulate, într-un singur loc.' : 'Toate rezervările active pentru spălare și uscare.'}</p>{mine.length === 0 && <div className="reservation-empty"><span aria-hidden="true">📅</span><h2>{history ? 'Nicio rezervare în istoric' : 'Nu ai rezervări active'}</h2><p>Alege o mașină de spălat sau un uscător și rezervă un interval.</p><button className="primary-btn" onClick={onBack}>Vezi echipamentele →</button></div>}<div className="reservation-list">{mine.map((booking) => {
-    const machine = equipment.find((item) => item.id === booking.machineId)
-    return <article className="reservation-card" key={booking.id}><div className="reservation-card-heading"><div><span className="eyebrow">{machine.type}</span><h2>{machine.name}</h2></div><span className={`status-badge ${booking.status === 'cancelled' ? 'danger' : history ? 'warning' : 'success'}`}>{booking.status === 'cancelled' ? 'Anulată' : history ? 'Încheiată' : 'Activă'}</span></div><p>{dateLabel(booking.date)} · <strong>{hourLabel(booking.hour)} – {hourLabel(booking.hour + 1)}</strong></p>{booking.reason && <p className="muted">Motivul anulării: {booking.reason}</p>}{booking.moves?.length > 0 && <p className="muted">Mutată de {booking.moves.length} {booking.moves.length === 1 ? 'oară' : 'ori'}. Ultimul interval anterior: {dateLabel(booking.moves.at(-1).date)}, {hourLabel(booking.moves.at(-1).hour)}.</p>}{!history && <div className="reservation-actions"><button className="primary-btn" onClick={() => onMove(booking)}>Vreau să mut rezervarea →</button><button className="reject-btn" onClick={() => { setCancelling(booking.id); setReason(''); setError('') }}>Anulează rezervarea</button></div>}{cancelling === booking.id && <form className="cancellation-form" onSubmit={confirmCancellation}><fieldset disabled={busy}><legend>De ce anulezi? <span>(opțional)</span></legend>{cancellationReasons.map((value) => <label key={value}><input type="radio" name="cancellation-reason" value={value} checked={reason === value} onChange={() => setReason(value)} />{value}</label>)}<label><input type="radio" name="cancellation-reason" checked={!reason} onChange={() => setReason('')} />Prefer să nu spun</label></fieldset>{error && <p className="reservation-error" role="alert">{error}</p>}<div className="reservation-actions"><button className="reject-btn" type="submit" disabled={busy}>{busy ? 'Se anulează…' : 'Confirmă anularea'}</button><button className="text-button" type="button" disabled={busy} onClick={() => setCancelling(null)}>Păstrează rezervarea</button></div></form>}</article>
-  })}</div></main>
-}
-
-function BookingPage({ machine, bookings, moving, onBack, onReserve }) {
-  const [today, setToday] = useState(() => new Date())
-  useEffect(() => {
-    const timer = window.setInterval(() => setToday(new Date()), 30000)
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [])
-  const [month, setMonth] = useState(() => {
-    const initial = moving ? new Date(`${moving.date}T12:00:00`) : today
-    return new Date(initial.getFullYear(), initial.getMonth(), 1)
-  })
-  const [date, setDate] = useState(moving?.date || dateKey(today))
-  const [hour, setHour] = useState(null)
-  const [error, setError] = useState('')
-  const [saving, setSaving] = useState(false)
-  const offset = (new Date(month.getFullYear(), month.getMonth(), 1).getDay() + 6) % 7
-  const days = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate()
-  const occupied = !moving && bookings.some((booking) => booking.machineId === machine.id)
-  const slotTaken = (value) => bookings.some((booking) => booking.id !== moving?.id && booking.machineId === machine.id && booking.date === date && booking.hour === value)
 
-  async function submit(event) {
-    event.preventDefault()
-    if (hour === null || saving) return
-    setError('')
-    setSaving(true)
-    try { await onReserve(machine, date, hour) }
-    catch (failure) { setError(failure.message); setSaving(false) }
+  const equipment = machines.data || []
+  const selectedMachine = equipment.find((machine) => machine.id === selection?.machineId)
+  const firstName = profile.data?.firstName || account.name
+
+  return <div className="app student-app">
+    <header className="navbar">
+      <a className="brand-link" href="#equipment" onClick={() => setSelection(null)}>🧺 Laundry Booking</a>
+      <div className="account-controls">
+        <ProfileAvatar profile={profile.data} />
+        <span>Bună, {firstName}!</span><button className="sidebar-logout" onClick={onLogout}>Ieșire</button>
+      </div>
+    </header>
+    <div onClick={(event) => { if (event.target.closest('a')) { setSelection(null); setNotice('') } }}>
+      <Navigation pages={pages} page={page} className="student-nav" />
+    </div>
+    <div className="dashboard dashboard-messages" aria-live="polite">
+      {notice && <p className="booking-notice">{notice}</p>}
+      {updates.length > 0 && <div className="booking-notice">
+        {updates.map((booking) => <p key={booking.id}>Rezervarea #{booking.id} · {labels[booking.status]}</p>)}
+        <button className="secondary-btn" onClick={() => setUpdates([])}>Închide</button>
+      </div>}
+    </div>
+    {page === 'equipment' && (selectedMachine ? <BookingPage key={selectedMachine.id} machine={selectedMachine}
+      now={now} userId={userId} replacement={selection.replacement}
+      onBack={() => { if (selection.replacement) window.location.hash = 'bookings'; setSelection(null) }}
+      onCreated={(booking) => {
+        setNotice(selection.replacement
+          ? `Rezervarea #${booking.id} a fost creată. Pentru a elibera intervalul vechi, anulează rezervarea #${selection.replacement.id}.`
+          : `Rezervarea #${booking.id} a fost confirmată.`)
+        setSelection(null)
+        void bookings.refresh()
+        window.location.hash = 'bookings'
+      }} /> : <Equipment machines={machines} onSelect={(machineId) => { setNotice(''); setSelection({ machineId }) }} />)}
+    {(page === 'bookings' || page === 'history' || page === 'activity') && <Reservations key={page} page={page}
+      bookings={bookings} machines={equipment} now={now} userId={userId}
+      onReplace={(booking) => {
+        setSelection({ machineId: booking.machineId, replacement: booking })
+        window.location.hash = 'equipment'
+      }} />}
+    {(page === 'report' || page === 'feedback') && <StudentMessage key={page} fault={page === 'report'} userId={userId} machines={machines} />}
+    {page === 'profile' && <main className="dashboard profile-page">
+      <a className="back-button" href="#equipment">← Înapoi la echipamente</a>
+      <h1>Profilul tău</h1>
+      <Resource source={profile}>{(details) =>
+        <StudentProfile profile={details} userId={userId} onSave={profile.refresh} onLogout={onLogout} />
+      }</Resource>
+    </main>}
+  </div>
+}
+
+function Equipment({ machines, onSelect }) {
+  return <main className="dashboard student-dashboard">
+    <div className="student-intro"><h1>Spălătoria căminului</h1><p>Alege echipamentul și verifică intervalele libere.</p></div>
+    <Resource source={machines} empty="Inventarul nu conține echipamente momentan.">{(items) =>
+      ['WASHER', 'DRYER'].map((type) => {
+        const group = items.filter((machine) => machine.type === type)
+        if (!group.length) return null
+        return <section className="equipment-section" key={type}>
+          <div className="equipment-heading"><h2>{type === 'WASHER' ? 'Mașini de spălat' : 'Uscătoare'}</h2></div>
+          <div className="machines-grid student-machines">{group.map((machine) => <article className="machine-card equipment-card" key={machine.id}>
+            <div className={`appliance-art ${type === 'DRYER' ? 'dryer-art' : ''}`} aria-hidden="true">
+              <div className="appliance-controls"><i /><i /><b /></div><div className="appliance-drum">≈</div>
+            </div>
+            <h3>{machine.name}</h3><p className="muted">Clădirea {machine.building}</p><Status value={machine.status} />
+            <button className="primary-btn" disabled={machine.status !== 'AVAILABLE'} onClick={() => onSelect(machine.id)}>Vezi intervalele</button>
+          </article>)}</div>
+        </section>
+      })}</Resource>
+  </main>
+}
+
+function Reservations({ page, bookings, machines, now, userId, onReplace }) {
+  const mutation = useMutation()
+  const [cancelling, setCancelling] = useState(null)
+  const [detail, setDetail] = useState(null)
+  const selected = useResource((signal) => detail === null ? Promise.resolve(null) : core.booking(detail, signal), detail)
+  const activity = page === 'activity'
+  const history = page === 'history'
+  const title = activity ? 'Activitatea rezervărilor' : history ? 'Istoricul rezervărilor' : 'Rezervările mele'
+
+  function change(id, start) {
+    void mutation.run(() => start ? core.start(id) : core.cancel(id), start ? 'Pornirea a fost confirmată.' : 'Rezervarea a fost anulată.',
+      () => {
+        setCancelling(null)
+        void bookings.refresh()
+        if (detail === id) void selected.refresh()
+      }, () => {
+        setCancelling(null)
+        void bookings.refresh()
+        if (detail === id) void selected.refresh()
+      })
   }
 
-  return (
-    <main className="dashboard booking-page">
-      <button className="back-button" onClick={onBack}>← Înapoi la echipamente</button>
-      <span className="eyebrow">REZERVAREA TA, ÎN CÂȚIVA PAȘI</span><h1>{moving ? 'Mută rezervarea.' : 'Alege momentul potrivit.'}</h1><p className="muted">{machine.name} · {machine.type} · 60 de minute doar pentru tine.</p>
-      <form onSubmit={submit} className="booking-layout">
-        <div className="booking-options">
-          <section className="calendar-panel" aria-labelledby="calendar-title">
-            <h2 id="calendar-title"><span className="step-number">1</span> Alege data</h2>
-            <div className="calendar-navigation"><button type="button" aria-label="Luna precedentă" disabled={month.getFullYear() === today.getFullYear() && month.getMonth() === today.getMonth()} onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() - 1, 1))}>←</button><h3 aria-live="polite">{month.toLocaleDateString('ro-RO', { month: 'long', year: 'numeric' })}</h3><button type="button" aria-label="Luna următoare" onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() + 1, 1))}>→</button></div>
-            <div className="calendar-grid">
-              {['Lu', 'Ma', 'Mi', 'Jo', 'Vi', 'Sâ', 'Du'].map((day) => <span className="weekday" key={day}>{day}</span>)}
-              {Array.from({ length: offset }, (_, index) => <span key={`empty-${index}`} />)}
-              {Array.from({ length: days }, (_, index) => {
-                const value = dateKey(new Date(month.getFullYear(), month.getMonth(), index + 1))
-                return <button type="button" key={value} className={`calendar-day ${value === dateKey(today) ? 'is-today' : ''}`} disabled={value < dateKey(today)} aria-label={dateLabel(value)} aria-pressed={date === value} onClick={() => { setDate(value); setHour(null); setError('') }}>{index + 1}</button>
-              })}
-            </div>
-            <p className="calendar-caption"><span /> Astăzi <span className="selected-dot" /> Ziua selectată</p>
-          </section>
-          <section className="time-panel" aria-labelledby="time-title">
-            <h2 id="time-title"><span className="step-number">2</span> Alege ora</h2><p className="muted">{dateLabel(date)} · intervale de o oră</p>
-            <div className="time-grid">{Array.from({ length: 24 }, (_, value) => <button type="button" key={value} disabled={occupied || slotTaken(value) || (moving?.date === date && moving?.hour === value) || new Date(`${date}T${hourLabel(value)}`).getTime() <= today.getTime()} aria-pressed={hour === value} onClick={() => { setHour(value); setError('') }}><strong>{hourLabel(value)}</strong><span>– {hourLabel(value + 1)}</span></button>)}</div>
-          </section>
+  return <main className="dashboard reservations-page">
+    <div className="section-heading"><h1>{title}</h1><button className="secondary-btn" onClick={bookings.refresh} disabled={bookings.loading}>Actualizează</button></div>
+    {activity && <p className="muted">Starea rezervărilor este actualizată cât timp pagina este deschisă.</p>}
+    <Feedback state={mutation} />
+    <Resource source={bookings}>{(data) => {
+      const mine = data.filter((booking) => booking.userId === userId && (activity || isActive(booking, now) !== history))
+      if (!activity && !history) mine.sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime))
+      if (!mine.length) return <div className="reservation-empty"><h2>{history ? 'Nicio rezervare în istoric' : 'Nu există rezervări de afișat'}</h2><a href="#equipment">Vezi echipamentele</a></div>
+      return <div className="reservation-list">{mine.map((booking) => <article className="reservation-card" key={booking.id}>
+        <div className="reservation-card-heading"><h2>{machineName(machines, booking.machineId)} <small>#{booking.id}</small></h2><Status value={booking.status} /></div>
+        <p>{range(booking)}</p>
+        {booking.startedAt && <p>Pornită la {formatDate(booking.startedAt)}</p>}
+        <div className="reservation-actions">
+          <button className="secondary-btn" aria-expanded={detail === booking.id} onClick={() => setDetail(detail === booking.id ? null : booking.id)}>Detalii</button>
+          {page === 'bookings' && canStart(booking, now) && <button className="primary-btn" disabled={mutation.busy || Boolean(bookings.error)}
+            onClick={() => change(booking.id, true)}>Am început</button>}
+          {booking.status === 'CREATED' && !activity && <>
+            {!history && machines.some((machine) => machine.id === booking.machineId && machine.status === 'AVAILABLE') &&
+              <button className="secondary-btn" disabled={mutation.busy || Boolean(bookings.error)} onClick={() => onReplace(booking)}>Alege alt interval</button>}
+            <button className="reject-btn" disabled={mutation.busy || Boolean(bookings.error)} onClick={() => setCancelling(booking.id)}>Anulează</button>
+          </>}
         </div>
-        <aside className="booking-summary"><span className="eyebrow">TOTUL PREGĂTIT?</span><h2>Rezervarea ta</h2><div className="summary-machine">{machine.type === 'Spălare' ? '🧺' : '☀'}<h3>{machine.name}</h3><p>{machine.type}</p></div><dl><div><dt>Data</dt><dd>{dateLabel(date)}</dd></div><div><dt>Interval</dt><dd>{hour === null ? 'Alege o oră' : `${hourLabel(hour)} – ${hourLabel(hour + 1)}`}</dd></div><div><dt>Durata</dt><dd>60 minute</dd></div></dl><p className="summary-note">{moving ? `Rezervarea actuală: ${dateLabel(moving.date)}, ${hourLabel(moving.hour)}. Intervalul actual rămâne rezervat până confirmi mutarea. Orele ocupate sunt dezactivate.` : 'După confirmare, echipamentul va apărea ocupat până la încheierea intervalului rezervat.'}</p>{occupied && <p className="reservation-error" role="alert">Echipamentul a fost rezervat între timp. Alege alt echipament.</p>}{error && <p className="reservation-error" role="alert">{error}</p>}<button className="primary-btn" type="submit" disabled={hour === null || occupied || saving}>{saving ? 'Se salvează…' : moving ? 'Confirmă mutarea →' : 'Confirmă rezervarea →'}</button></aside>
-      </form>
-    </main>
-  )
+        {detail === booking.id && <Resource source={selected}>{(item) => item?.userId === userId &&
+          <p>Rezervarea #{item.id} · {range(item)} · {labels[item.status]}</p>}</Resource>}
+      </article>)}</div>
+    }}</Resource>
+    {cancelling !== null && <Confirm title={`Anulezi rezervarea #${cancelling}?`} busy={mutation.busy}
+      onClose={() => setCancelling(null)} onConfirm={() => change(cancelling, false)}>Intervalul va fi eliberat.</Confirm>}
+  </main>
+}
+
+function StudentMessage({ fault, userId, machines }) {
+  const [machine, setMachine] = useState('')
+  const [message, setMessage] = useState('')
+  const mutation = useMutation()
+  const limit = fault ? 500 : 2000
+
+  function submit(event) {
+    event.preventDefault()
+    const value = message.trim()
+    if (!value || value.length > limit || (fault && !machines.data?.some(({ id }) => String(id) === machine))) return
+    void mutation.run(() => fault ? core.report({ machineId: Number(machine), reportedBy: userId, description: value })
+      : core.submitFeedback({ userId, message: value }), fault ? 'Defecțiunea a fost înregistrată.' : 'Feedback-ul a fost trimis.',
+    () => setMessage(''))
+  }
+
+  return <main className="dashboard reservations-page">
+    <h1>{fault ? 'Raportează o defecțiune' : 'Trimite feedback'}</h1>
+    <form className="content-card entry-form" onSubmit={submit}>
+      <fieldset disabled={mutation.busy}>
+        {fault && <Resource source={machines} empty="Nu există echipamente disponibile pentru raportare.">{(items) =>
+          <MachinePicker machines={items} value={machine} onChange={setMachine} required />}</Resource>}
+        <label>{fault ? 'Descrierea defecțiunii' : 'Mesajul tău'}
+          <textarea maxLength={limit} value={message} onChange={(event) => setMessage(event.target.value)} required rows={5} />
+        </label>
+        <p className="muted">{message.length} / {limit}</p>
+        <button className="primary-btn" disabled={!message.trim() || (fault && (!machine || Boolean(machines.error)))}>{mutation.busy ? 'Se trimite…' : 'Trimite'}</button>
+      </fieldset>
+      <Feedback state={mutation} />
+    </form>
+  </main>
 }
