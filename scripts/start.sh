@@ -79,7 +79,7 @@ if is_running core-service; then
     ok "core-service is already running"
 else
     info "Starting core-service (first run downloads dependencies and can take a few minutes)"
-    start_bg core-service core-service ./mvnw -q spring-boot:run
+    start_bg core-service core-service env SPRING_PROFILES_ACTIVE=local ./mvnw spring-boot:run
     wait_for "core-service" "http://localhost:8081/v3/api-docs" 300 "$RUN_DIR/core-service.log"
 fi
 
