@@ -39,6 +39,15 @@ stop_bg() {
 stop_bg web-client
 stop_bg core-service
 
+# Safety net: stop whatever still listens on the app ports (Maven/Vite child processes)
+for port in 8081 5173; do
+    if fuser "$port/tcp" >/dev/null 2>&1; then
+        info "Port $port still in use, stopping the process"
+        fuser -k "$port/tcp" >/dev/null 2>&1
+    fi
+done
+ok "Ports 8081 and 5173 are free"
+
 if [[ "${1:-}" != "--keep-docker" ]]; then
     info "Stopping Docker services"
     docker compose down
